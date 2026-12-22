@@ -1,3 +1,32 @@
+{% macro requests(steps) %}
+<table class="requests">
+  <thead><tr><th>User</th><th>Request</th><th>Status</th><th>Response</th></tr></thead>
+  <tbody>
+  {% for s in steps %}
+  <tr class="{{ s.phase }}">
+    <td>{{ "no login" if s.actor == "anonymous" else s.actor }}</td>
+    <td><code>{{ s.request }}</code>{% if s.sent %}<code class="sent">{{ s.sent }}</code>{% endif %}</td>
+    <td>{{ s.status }}</td>
+    <td><code>{{ s.received }}</code></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+{% macro entry(v) %}
+<article id="result-{{ v.number }}">
+  <h3>{{ v.finding.action[0] | upper }}{{ v.finding.action[1:] }}
+    {%- if v.finding.severity %} <span class="severity">({{ v.finding.severity }})</span>{% endif %}</h3>
+  <p><code>{{ v.finding.method }} {{ v.finding.path }}</code></p>
+  <p>{{ v.finding.reason }}</p>
+  {% set key = v.steps | selectattr("phase", "in", ["attack", "check"]) | list %}
+  {% if key %}{{ requests(key) }}{% endif %}
+  {% if v.steps | length > key | length %}
+  <details><summary>All {{ v.steps | length }} requests of this test, with its controls</summary>
+  {{ requests(v.steps) }}</details>
+  {% endif %}
+</article>
+{% endmacro %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -6,90 +35,128 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>bolaprobe report</title>
 <style>
-  :root { --bg:#f6f7f9; --card:#fff; --text:#1b2330; --muted:#5b6675; --line:#dfe3e9;
-          --bad:#b3261e; --warn:#8a5a00; --good:#1a7044; --skip:#5b6675; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#12161d; --card:#1a2029; --text:#e6eaf0; --muted:#9aa5b4; --line:#2d3643;
-            --bad:#ff8a80; --warn:#f0b849; --good:#6fd19b; --skip:#9aa5b4; }
-  }
-  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
-  main { max-width:1000px; margin:0 auto; padding:32px 20px 48px; }
-  h1 { font-size:24px; margin:0; }
-  h2 { font-size:17px; margin:32px 0 8px; }
-  p { margin:4px 0; }
-  .muted { color:var(--muted); }
-  .summary { display:flex; flex-wrap:wrap; gap:8px 28px; margin:20px 0; padding:0; list-style:none; }
-  .summary strong { font-size:26px; margin-right:6px; }
-  .VULNERABLE { color:var(--bad); } .OK { color:var(--good); } .SKIPPED { color:var(--skip); }
-  .REVIEW, .INCONCLUSIVE { color:var(--warn); }
-  .findings { background:var(--card); border:1px solid var(--line); border-radius:8px; }
-  details + details { border-top:1px solid var(--line); }
-  summary { display:grid; grid-template-columns:64px minmax(0,1.3fr) minmax(0,1.5fr) 125px 70px;
-            gap:12px; align-items:baseline; padding:11px 16px; cursor:pointer; overflow-wrap:anywhere; }
-  summary:hover { background:var(--bg); }
-  .method, .path, pre { font-family:ui-monospace,Consolas,monospace; font-size:13px; }
-  .method, .verdict { font-weight:650; }
-  .detail { padding:2px 16px 16px; }
-  .steps { overflow-x:auto; }
-  table { border-collapse:collapse; width:100%; margin-top:10px; font-size:13px; }
-  th, td { text-align:left; vertical-align:top; padding:6px 10px 6px 0; border-top:1px solid var(--line); }
-  th { color:var(--muted); font-weight:500; }
-  pre { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
-  @media (max-width:700px) { summary { grid-template-columns:64px 1fr; } }
+  :root { color-scheme: light; --ink: #20262e; --soft: #59636e; --rule: #c9d0d8; --breach: #b9261c;
+          --doubt: #ffe08a; --pen: #ffec7a; --link: #1b4f9c; }
+  body { margin: 0; background: #fff; color: var(--ink);
+         font: 17px/1.5 Calibri, Carlito, "Gill Sans", "Noto Sans", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 44px 24px 72px; }
+  h1 { font-size: 34px; line-height: 1.2; margin: 0 0 6px; }
+  h2 { font-size: 25px; margin: 52px 0 4px; }
+  h3 { font-size: 20px; margin: 34px 0 2px; }
+  p { margin: 0 0 6px; max-width: 68ch; }
+  a { color: var(--link); }
+  a:focus-visible, summary:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+  code { font: 14px/1.45 Consolas, "DejaVu Sans Mono", monospace; overflow-wrap: anywhere; }
+  .soft, .severity { color: var(--soft); }
+  .severity { font-weight: normal; }
+  .scan { max-width: none; }
+  .wide { overflow-x: auto; }
+
+  .access { border-collapse: separate; border-spacing: 4px; margin: 28px -4px 10px; width: 100%; }
+  .access th { font-weight: normal; text-align: left; padding: 4px 8px; }
+  .access thead th { color: var(--soft); text-align: center; }
+  .access { table-layout: fixed; min-width: 560px; }
+  .access thead th:first-child { width: 38%; }
+  .access tbody th { padding-left: 0; }
+  .access tbody th strong { display: block; font-size: 20px; line-height: 1.25; }
+  .access td { text-align: center; padding: 0; height: 54px; border: 1px solid var(--rule); }
+  .access td.none { border-color: transparent; }
+  .access td a { display: block; line-height: 54px; color: inherit; text-decoration: none; }
+  .access td a:hover { text-decoration: underline; }
+  .access .VULNERABLE { background: var(--breach); border-color: var(--breach); color: #fff;
+                        font-weight: bold; font-size: 20px; }
+  .access .REVIEW, .access .INCONCLUSIVE { background: var(--doubt); border-color: var(--doubt); }
+  .access .SKIPPED { color: var(--soft); border-style: dashed; }
+
+  .requests { border-collapse: collapse; width: 100%; margin: 10px 0; table-layout: fixed; }
+  .requests th { text-align: left; font-weight: normal; color: var(--soft); }
+  .requests th, .requests td { padding: 6px 12px 6px 0; vertical-align: top; border-bottom: 1px solid var(--rule); }
+  .requests th:nth-child(1) { width: 66px; } .requests th:nth-child(2) { width: 36%; }
+  .requests th:nth-child(3) { width: 66px; }
+  .requests tr.attack td:first-child { font-weight: bold; color: var(--breach); }
+  .sent { display: block; color: var(--soft); }
+  mark { background: var(--pen); color: inherit; }
+  summary { cursor: pointer; color: var(--link); padding: 4px 0; }
+  ul { padding-left: 20px; }
+  @media print { main { padding: 0; } .VULNERABLE, mark { print-color-adjust: exact; } }
+  @media (max-width: 640px) { .access td, .access td a { font-size: 15px; } .requests { min-width: 620px; }
+    article { overflow-x: auto; } }
 </style>
 </head>
 <body>
 <main>
-  <h1>Object-level authorization report</h1>
-  <p class="muted">{{ target }} &middot; {{ date }} &middot; bolaprobe {{ version }}</p>
-  <ul class="summary">
-  {% for verdict, count in summary %}
-    <li class="{{ verdict }}"><strong>{{ count }}</strong>{{ verdict }}</li>
+  <h1>Can user B get to user A's data?</h1>
+  <p>
+  {% if vulnerable %}
+    Yes. {{ vulnerable | length }} of the {{ tested }} operations tested let B through.
+  {% elif not tested %}
+    Nothing was tested, so this scan cannot say.
+  {% elif unclear %}
+    No confirmed case, but {{ unclear | length }} of the {{ tested }} operations tested need a closer look.
+  {% else %}
+    Not in the {{ tested }} operation{{ "" if tested == 1 else "s" }} tested.
+  {% endif %}
+  </p>
+  <p class="soft scan">Scan of {{ target }} on {{ date }}, with bolaprobe {{ version }}.</p>
+
+  {% if table %}
+  <div class="wide"><table class="access">
+    <thead><tr><th></th>{% for name in columns.values() %}<th scope="col">{{ name }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for row in table %}
+    <tr>
+      <th scope="row"><strong>{{ row.name }}</strong><code class="soft">{{ row.path }}</code></th>
+      {% for method in columns %}
+      {% set cell = row.cells[method] %}
+      {% if cell %}
+      <td class="{{ cell.verdict }}"><a href="#{{ "skipped" if cell.verdict == "SKIPPED" else "result-%d" % cell.number }}">{{ cell.answer }}</a></td>
+      {% else %}
+      <td class="none"></td>
+      {% endif %}
+      {% endfor %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="soft">An empty space means that the API has no such operation.</p>
+  {% endif %}
+
+  {% if vulnerable %}
+  <h2>What B was able to do</h2>
+  <p>A's private data, or the value B managed to write, is <mark>highlighted</mark>.</p>
+  {% for v in vulnerable %}{{ entry(v) }}{% endfor %}
+  <h2>How to fix it</h2>
+  <p>In every operation that receives an ID, check on the server that the object belongs to the
+  logged-in user, or that the user has been given access to it. Using IDs that are hard to guess
+  does not replace that check. OWASP describes the flaw as API1:2023, Broken Object Level
+  Authorization.</p>
+  {% endif %}
+
+  {% if unclear %}
+  <h2>What needs a closer look</h2>
+  {% for v in unclear %}{{ entry(v) }}{% endfor %}
+  {% endif %}
+
+  {% if passed %}
+  <h2>What was blocked or is public</h2>
+  <p>These tests found no flaw. That does not prove that the API is secure.</p>
+  {% for v in passed %}
+  <details id="result-{{ v.number }}">
+    <summary><code>{{ v.finding.method }} {{ v.finding.path }}</code> {{ v.finding.reason }}</summary>
+    {{ requests(v.steps) }}
+  </details>
   {% endfor %}
-  </ul>
-  <div class="findings">
-  {% for f in findings %}
-    <details>
-      <summary>
-        <span class="method">{{ f.method }}</span>
-        <span class="path">{{ f.path }}</span>
-        <span>{{ f.action }}</span>
-        <span class="verdict {{ f.verdict }}">{{ f.verdict }}</span>
-        <span>{{ f.severity or "" }}</span>
-      </summary>
-      <div class="detail">
-        <p>{{ f.reason }}</p>
-        {% if f.steps %}
-        <div class="steps"><table>
-          <tr><th>User</th><th>Request</th><th>Status</th><th>Response</th></tr>
-          {% for s in f.steps %}
-          <tr>
-            <td>{{ s.actor }}</td>
-            <td><pre>{{ s.method }} {{ s.path }}</pre></td>
-            <td>{{ s.status or "no answer" }}</td>
-            <td><pre>{{ s.body }}</pre></td>
-          </tr>
-          {% endfor %}
-        </table></div>
-        {% endif %}
-      </div>
-    </details>
-  {% endfor %}
-  </div>
+  {% endif %}
+
+  {% if skipped %}
+  <h2 id="skipped">What was not tested</h2>
+  <ul>{% for f in skipped %}<li><code>{{ f.method }} {{ f.path }}</code><br>{{ f.reason }}</li>{% endfor %}</ul>
+  {% endif %}
+
   {% if leftovers %}
   <h2>Test data that could not be deleted</h2>
-  <ul>{% for item in leftovers %}<li>{{ item }}</li>{% endfor %}</ul>
+  <ul>{% for item in leftovers %}<li><code>{{ item }}</code></li>{% endfor %}</ul>
   {% endif %}
-  {% if findings | selectattr("verdict", "equalto", "VULNERABLE") | list %}
-  <h2>How to fix it</h2>
-  <p>Check on the server, in every operation that receives an object ID, that the object belongs to
-  the logged-in user or that the user has been given access to it. Hard-to-guess IDs are not a
-  replacement for that check.
-  See OWASP API1:2023, Broken Object Level Authorization.</p>
-  {% endif %}
-  <h2>Reading this report</h2>
-  <p class="muted">Select a row to see the requests behind it. Severity is a triage order, not a CVSS
-  score. OK means that this test found no flaw; it does not prove that the API is secure.</p>
 </main>
 </body>
 </html>

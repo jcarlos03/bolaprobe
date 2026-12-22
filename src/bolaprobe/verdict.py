@@ -66,7 +66,7 @@ def judge_read(
             return Verdict.REVIEW, f"B received fields that match A's object: {', '.join(fields)}."
         if attacker.text and not attacker.is_json:
             return Verdict.REVIEW, "B got a successful response that is not JSON."
-        return Verdict.OK, f"B got {attacker.status}, but the body has none of A's data."
+        return Verdict.OK, f"B got {attacker.status}, but the response has none of A's data."
 
     return Verdict.INCONCLUSIVE, f"B got {attacker.status}, which does not show an access check."
 
@@ -76,12 +76,13 @@ def judge_write(
     attacker_marker: str | None,
     before: Reply,
     before_again: Reply,
-    attacker: Reply,
+    attacker: Reply | None,
     after: Reply,
 ) -> tuple[Verdict, str]:
     """Judge B's PUT, PATCH or DELETE by what A sees afterwards.
 
-    B's status code only matters when the object did not change.
+    B's status code only matters when the object did not change. ``attacker`` is None when
+    the connection was lost: the API may still have carried out the request.
     """
     if after.status in DENIED:
         return Verdict.VULNERABLE, f"After B's request, A gets {after.status} for the object."
@@ -89,10 +90,12 @@ def judge_write(
         return Verdict.INCONCLUSIVE, f"A got {after.status} when checking the object again."
     if attacker_marker and contains_value(after, attacker_marker):
         return Verdict.VULNERABLE, "A now sees the value that B wrote."
-    if contains_value(attacker, owner_marker):
+    if attacker and contains_value(attacker, owner_marker):
         return Verdict.VULNERABLE, "The write response gave B private data that belongs to A."
     if changed(before, before_again, after):
         return Verdict.REVIEW, "The object changed, but not in the way B requested."
+    if attacker is None:
+        return Verdict.INCONCLUSIVE, "B's request got no answer, and A's object did not change."
     if attacker.ok or attacker.status in DENIED:
         return Verdict.OK, f"B got {attacker.status} and A's object did not change."
     return Verdict.INCONCLUSIVE, f"B got {attacker.status}, which does not show an access check."

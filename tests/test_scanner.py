@@ -239,3 +239,65 @@ def test_unsupported_operations_are_skipped_with_a_reason():
 def test_configured_path_must_exist_in_the_openapi_file():
     with pytest.raises(ConfigError, match="/items"):
         FakeApi().scan(operations=[Operation("GET", "/typo/{id}")])
+
+
+def test_a_leak_in_a_response_header_is_found():
+    def header(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if user == "B" and request.method == "GET" and item and item["owner"] == "A":
+            return httpx.Response(200, json={}, headers={"x-note": item["v"]})
+
+    assert FakeApi(header).scan()[0]["GET"] is Verdict.VULNERABLE
+
+
+@pytest.mark.parametrize(
+    ("carried_out", "expected"), [(True, Verdict.VULNERABLE), (False, Verdict.INCONCLUSIVE)]
+)
+def test_a_write_whose_answer_is_lost_is_still_checked(carried_out, expected):
+    def lost(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        if user == "B" and request.method in ("PUT", "DELETE") and api.items[key]["owner"] == "A":
+            if carried_out and request.method == "DELETE":
+                del api.items[key]
+            elif carried_out:
+                api.items[key].update(json.loads(request.content))
+            raise httpx.ReadTimeout("lost")
+        return missing_is_404(api, request, user)
+
+    verdicts, _ = FakeApi(lost).scan()
+    assert verdicts == {"GET": Verdict.OK, "PUT": expected, "DELETE": expected}
+
+
+def test_deeply_nested_responses_do_not_stop_the_scan():
+    deep = "[" * 100_000 + "]" * 100_000
+
+    def nested(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if user == "B" and item and item["owner"] == "A":
+            return httpx.Response(200, text=deep)
+
+    assert FakeApi(nested).scan(operations=ALL[:1])[0]["GET"] is Verdict.REVIEW
+
+
+@pytest.mark.parametrize("checks_owner", [True, False])
+def test_the_client_can_choose_the_id(checks_owner):
+    books = {}
+
+    def library(api, request, user):
+        if user is None:
+            return httpx.Response(401, json={})
+        if request.method == "POST":
+            book = json.loads(request.content)
+            books[book["title"]] = (user, book)
+            return httpx.Response(200, json={"status": "success"})
+        title = request.url.path.rsplit("/", 1)[-1]
+        owner, book = books[title]
+        if checks_owner and owner != user:
+            # Repeating the ID is not a leak: B already sent it in the URL.
+            return httpx.Response(404, json={"message": f"{title} not found"})
+        return httpx.Response(200, json=book)
+
+    recipe = Create("/items", {"title": "{{id}}", "secret": "{{marker}}"}, id_field=None)
+    resource = Resource(ITEM, "book", create=recipe)
+    verdicts, _ = FakeApi(library).scan(resource, ALL[:1])
+    assert verdicts["GET"] is (Verdict.OK if checks_owner else Verdict.VULNERABLE)

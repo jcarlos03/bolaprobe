@@ -1,17 +1,27 @@
 """Terminal and HTML output. Everything that comes from the API is treated as hostile."""
 
+import json
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
 from jinja2 import Environment, PackageLoader
+from markupsafe import Markup, escape
 
 from bolaprobe import __version__
 from bolaprobe.scanner import Finding, PlannedTest
 from bolaprobe.verdict import Verdict
 
 MAX_BODY = 600
+COLUMNS = {"GET": "read", "PUT": "replace", "PATCH": "change", "DELETE": "delete"}
+ANSWERS = {
+    Verdict.VULNERABLE: "yes",
+    Verdict.OK: "no",
+    Verdict.REVIEW: "maybe",
+    Verdict.INCONCLUSIVE: "unknown",
+    Verdict.SKIPPED: "not tested",
+}
 COLORS = {
     Verdict.VULNERABLE: "31;1",
     Verdict.REVIEW: "33",
@@ -81,26 +91,110 @@ def render_plan(tests: Sequence[PlannedTest]) -> str:
     return "\n".join(printable(line) for line in lines)
 
 
+def redact(text: str, secrets: Sequence[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def excerpt(text: str, evidence: Any) -> Markup:
+    """Escape a response and highlight the evidence, keeping it in view if the text is long."""
+    needle = "" if evidence is None else str(evidence)
+    if needle not in text:
+        needle = json.dumps(needle)[1:-1]  # As written in JSON that escapes accents
+    position = text.find(needle) if needle else -1
+    start = max(0, position - MAX_BODY // 2) if position + len(needle) > MAX_BODY else 0
+    end = start + MAX_BODY
+    shown = text[start:end]
+    if position >= 0:
+        shown = Markup("<mark>{}</mark>").format(needle).join(map(escape, shown.split(needle)))
+    return Markup("{}{}{}").format("... " if start else "", shown, " ..." if text[end:] else "")
+
+
+def access_table(findings: Sequence[Finding]) -> list[dict[str, Any]]:
+    """One row per resource, one column per operation: what could B do with A's data?"""
+    rows: dict[str, dict[str, Any]] = {}
+    for number, finding in enumerate(findings, 1):
+        if finding.resource and finding.method in COLUMNS:
+            row = rows.setdefault(
+                finding.path, {"name": finding.resource.name, "path": finding.path, "cells": {}}
+            )
+            public = finding.verdict is Verdict.OK and finding.resource.public
+            row["cells"][finding.method] = {
+                "number": number,
+                "answer": "public" if public else ANSWERS[finding.verdict],
+                "verdict": finding.verdict,
+            }
+    return list(rows.values())
+
+
 def render_html(
     findings: Sequence[Finding], leftovers: Sequence[str], target: str, secrets: Sequence[str]
 ) -> str:
-    def clean(text: str) -> str:
-        for secret in secrets:
-            text = text.replace(secret, "[REDACTED]")
-        return text if len(text) <= MAX_BODY else f"{text[:MAX_BODY]}... (truncated)"
+    def view(number: int, finding: Finding) -> dict[str, Any]:
+        steps = []
+        for step in finding.steps:
+            headers = [
+                f"{name}: {value}"
+                for name, value in step.headers
+                if finding.evidence is not None and str(finding.evidence) in value
+            ]
+            text = redact("\n".join([*headers, step.body]), secrets)
+            steps.append(
+                {
+                    "actor": step.actor,
+                    "request": redact(f"{step.method} {step.path}", secrets),
+                    "sent": excerpt(redact(step.sent, secrets), finding.evidence),
+                    "status": step.status or "no answer",
+                    "received": excerpt(text, finding.evidence),
+                    "phase": step.phase,
+                }
+            )
+        return {"number": number, "finding": finding, "steps": steps}
 
-    findings = [
-        replace(f, steps=[replace(s, path=clean(s.path), body=clean(s.body)) for s in f.steps])
-        for f in findings
-    ]
+    views = [view(number, finding) for number, finding in enumerate(findings, 1)]
+    tested = [f for f in findings if f.verdict is not Verdict.SKIPPED]
     environment = Environment(
         loader=PackageLoader("bolaprobe"), autoescape=True, trim_blocks=True, lstrip_blocks=True
     )
     return environment.get_template("report.html.j2").render(
-        findings=findings,
+        columns=COLUMNS,
+        table=access_table(findings),
+        vulnerable=[v for v in views if v["finding"].verdict is Verdict.VULNERABLE],
+        unclear=[
+            v for v in views if v["finding"].verdict in (Verdict.REVIEW, Verdict.INCONCLUSIVE)
+        ],
+        passed=[v for v in views if v["finding"].verdict is Verdict.OK],
+        skipped=[f for f in findings if f.verdict is Verdict.SKIPPED],
+        tested=len(tested),
         leftovers=leftovers,
-        summary=summary(findings),
         target=target,
-        date=datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        date=datetime.now(UTC).strftime("%d %B %Y, %H:%M UTC"),
         version=__version__,
     )
+
+
+def render_json(findings: Sequence[Finding], leftovers: Sequence[str], target: str) -> str:
+    """Results for other programs. Response bodies are left out because they can be private."""
+    document = {
+        "bolaprobe": __version__,
+        "target": target,
+        "date": datetime.now(UTC).isoformat(timespec="seconds"),
+        "findings": [
+            {
+                "method": f.method,
+                "path": f.path,
+                "action": f.action,
+                "verdict": f.verdict,
+                "severity": f.severity,
+                "reason": f.reason,
+                "requests": [
+                    {"user": s.actor, "method": s.method, "path": s.path, "status": s.status}
+                    for s in f.steps
+                ],
+            }
+            for f in findings
+        ],
+        "leftovers": list(leftovers),
+    }
+    return json.dumps(document, indent=2)

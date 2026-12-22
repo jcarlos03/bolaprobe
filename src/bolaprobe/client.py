@@ -4,6 +4,7 @@ import ipaddress
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,6 +12,7 @@ import httpx
 
 from bolaprobe import __version__
 
+NOT_JSON = object()
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -32,26 +34,27 @@ class User:
 class Reply:
     status: int
     text: str
+    headers: tuple[tuple[str, str], ...] = ()
 
     @property
     def ok(self) -> bool:
         return 200 <= self.status < 300
 
+    @cached_property
+    def _parsed(self) -> Any:
+        try:
+            return json.loads(self.text)
+        except (ValueError, RecursionError):  # A hostile body can be nested thousands of levels.
+            return NOT_JSON
+
     @property
     def is_json(self) -> bool:
-        try:
-            json.loads(self.text)
-        except ValueError:
-            return False
-        return True
+        return self._parsed is not NOT_JSON
 
     @property
     def body(self) -> Any:
         """Parsed JSON, or the raw text when the response is not JSON."""
-        try:
-            return json.loads(self.text)
-        except ValueError:
-            return self.text
+        return self._parsed if self.is_json else self.text
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,9 @@ class Step:
     path: str
     status: int | None
     body: str
+    phase: str = "control"  # control, attack, check or cleanup
+    sent: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 def host_port(url: str) -> str:
@@ -134,20 +140,25 @@ class ScopedClient:
             response = self._http.request(method, url, **kwargs)
         except (httpx.HTTPError, httpx.InvalidURL) as error:
             raise ProbeError(f"{method} request failed: {type(error).__name__}") from error
-        return Reply(response.status_code, response.text)
+        return Reply(response.status_code, response.text, tuple(response.headers.items()))
 
-    def send(self, user: User | None, method: str, path: str, body: Any = None) -> Reply:
+    def send(
+        self, user: User | None, method: str, path: str, body: Any = None, phase: str = "control"
+    ) -> Reply:
         """Send a request to the target as ``user``, or anonymously when it is None."""
         if not path.startswith("/"):
             raise ScopeError(f"Path must start with '/': {path}")
         actor = user.name if user else "anonymous"
+        sent = "" if body is None else json.dumps(body, ensure_ascii=False)
         headers = {"Authorization": f"Bearer {user.token}"} if user else {}
         try:
             reply = self._request(method, self.target + path, headers=headers, json=body)
         except ProbeError:
-            self.log.append(Step(actor, method, path, None, ""))
+            self.log.append(Step(actor, method, path, None, "", phase, sent))
             raise
-        self.log.append(Step(actor, method, path, reply.status, reply.text))
+        self.log.append(
+            Step(actor, method, path, reply.status, reply.text, phase, sent, reply.headers)
+        )
         return reply
 
     def fetch(self, url: str) -> str:

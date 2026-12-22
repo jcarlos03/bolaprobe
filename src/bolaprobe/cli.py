@@ -10,8 +10,9 @@ from bolaprobe import __version__
 from bolaprobe.client import ProbeError, ScopedClient, ScopeError
 from bolaprobe.config import Config, ConfigError, load_config
 from bolaprobe.openapi import SpecError, parse_operations
-from bolaprobe.report import render_html, render_plan, render_text
+from bolaprobe.report import render_html, render_json, render_plan, render_text
 from bolaprobe.scanner import Finding, Scanner
+from bolaprobe.starter import starter_config
 from bolaprobe.verdict import Verdict
 
 EXIT_CODES = """exit codes:
@@ -53,10 +54,30 @@ def supports_color() -> bool:
 def read_spec(client: ScopedClient, location: str) -> str:
     if location.startswith(("http://", "https://")):
         return client.fetch(location)
+    return read_spec_file(location)
+
+
+def read_spec_file(location: str | Path) -> str:
     try:
         return Path(location).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise ConfigError(f"Cannot read the OpenAPI file {location}") from error
+
+
+def write_starter(config: Path, spec: Path) -> int:
+    text = read_spec_file(spec)
+    try:
+        location = os.path.relpath(spec, config.parent).replace(os.sep, "/")
+    except ValueError:  # Another drive on Windows
+        location = str(spec.resolve())
+    draft = starter_config(text, location)
+    try:
+        with config.open("x", encoding="utf-8", newline="\n") as file:
+            file.write(draft)
+    except FileExistsError as error:
+        raise ConfigError(f"{config} already exists and was not changed") from error
+    print(f"Wrote {config}. Replace every CHANGE_ME and check the rest before scanning.")
+    return 0
 
 
 def scan(config: Config, args: argparse.Namespace) -> int:
@@ -80,6 +101,10 @@ def scan(config: Config, args: argparse.Namespace) -> int:
         html = render_html(findings, scanner.leftovers, config.target, secrets)
         args.html.write_text(html, encoding="utf-8")
         print(f"\nReport: {args.html}")
+    if args.json:
+        text = render_json(findings, scanner.leftovers, config.target)
+        args.json.write_text(text, encoding="utf-8")
+        print(f"Results: {args.json}")
     return exit_code(findings)
 
 
@@ -92,6 +117,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("config", type=Path, help="YAML configuration file")
     parser.add_argument("--html", type=Path, metavar="FILE", help="also write an HTML report")
+    parser.add_argument("--json", type=Path, metavar="FILE", help="also write the results as JSON")
+    parser.add_argument(
+        "--init", type=Path, metavar="OPENAPI", help="draft CONFIG from a local OpenAPI file"
+    )
     parser.add_argument("--dry-run", action="store_true", help="show the plan and test nothing")
     parser.add_argument(
         "--confirm-host",
@@ -105,6 +134,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     try:
+        if args.init:
+            return write_starter(args.config, args.init)
         return scan(load_config(args.config, os.environ), args)
     except (ConfigError, SpecError, ScopeError, ProbeError, OSError) as error:
         print(f"Error: {error}", file=sys.stderr)

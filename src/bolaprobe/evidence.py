@@ -8,15 +8,19 @@ from bolaprobe.client import Reply
 MIN_SUBSTRING = 6
 
 
-def flatten(value: Any, path: tuple = ()) -> dict[tuple, Any]:
+def flatten(value: Any) -> dict[tuple, Any]:
     """Map the path of every leaf to its value: {"a": [1]} becomes {("a", 0): 1}."""
-    if isinstance(value, dict) and value:
-        items = value.items()
-    elif isinstance(value, list) and value:
-        items = enumerate(value)
-    else:
-        return {path: value}
-    return {p: v for key, child in items for p, v in flatten(child, (*path, key)).items()}
+    leaves = {}
+    pending = [((), value)]  # A stack, because recursion would fail on deeply nested bodies.
+    while pending:
+        path, node = pending.pop()
+        if isinstance(node, dict) and node:
+            pending += [((*path, key), child) for key, child in node.items()]
+        elif isinstance(node, list) and node:
+            pending += [((*path, index), child) for index, child in enumerate(node)]
+        else:
+            leaves[path] = node
+    return leaves
 
 
 def same(left: Any, right: Any) -> bool:
@@ -25,7 +29,8 @@ def same(left: Any, right: Any) -> bool:
 
 
 def contains_value(reply: Reply, wanted: Any) -> bool:
-    for value in flatten(reply.body).values():
+    """Look for a value in the body and in the headers."""
+    for value in [*flatten(reply.body).values(), *(value for _, value in reply.headers)]:
         if same(value, wanted):
             return True
         if isinstance(wanted, str) and isinstance(value, str):

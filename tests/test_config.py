@@ -73,6 +73,8 @@ def broken(path, value):
         (["resources", 0, "create", "body"], {"note": "fixed"}, "marker"),
         (["resources", 0, "update", "put"], {"note": "fixed"}, "marker"),
         (["resources", 0, "update", "delete"], {"note": "{{marker}}"}, "delete"),
+        (["resources", 0, "create", "body"], {"note": "{{marker}}", "n": float("nan")}, "JSON"),
+        (["resources", 0, "create", "id_field"], "CHANGE_ME", r"resources\[0\].create.id_field"),
         (["resources", 1, "path"], "/orders/{id}", "twice"),
         (["resources", 1, "existing", "attacker_id"], None, "attacker_id"),
         (["resources", 1, "existing", "attacker_id"], 1, "different"),
@@ -99,3 +101,27 @@ def test_tokens_must_exist_and_differ(tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(ConfigError, match="Cannot read"):
         load_config(tmp_path / "nope.yml", ENV)
+
+
+@pytest.mark.parametrize("token", ["contrase\u00f1a", "two words", "line\n"])
+def test_impossible_tokens_are_explained_without_printing_them(tmp_path, token):
+    with pytest.raises(ConfigError, match="T_A") as error:
+        load(tmp_path, VALID, ENV | {"T_A": token})
+    assert token not in str(error.value)
+
+
+def test_unquoted_dates_stay_as_text(tmp_path):
+    text = yaml.safe_dump(VALID).replace(
+        "note: '{{marker}}'", "{note: '{{marker}}', d: 2026-01-31}"
+    )
+    text = text.replace("body:\n      {", "body: {").replace("put:\n      {", "put: {")
+    assert load(tmp_path, text).resources[0].create.body["d"] == "2026-01-31"
+
+
+def test_id_can_be_chosen_by_the_client(tmp_path):
+    body = {"title": "{{id}}", "secret": "{{marker}}"}
+    data = broken(["resources", 0, "create", "body"], body)
+    assert load(tmp_path, data).resources[0].create.id_field is None
+    data["resources"][0]["create"]["id_field"] = "id"
+    with pytest.raises(ConfigError, match="not both"):
+        load(tmp_path, data)

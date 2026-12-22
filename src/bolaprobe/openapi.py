@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 import yaml
 
@@ -20,8 +21,8 @@ class Operation:
     path: str
 
 
-def parse_operations(text: str) -> list[Operation]:
-    """Read a JSON or YAML document. The ``servers`` list is deliberately ignored."""
+def load_spec(text: str) -> dict[str, Any]:
+    """Read a JSON or YAML document."""
     try:
         try:
             spec = json.loads(text)
@@ -31,12 +32,16 @@ def parse_operations(text: str) -> list[Operation]:
         raise SpecError("The OpenAPI file is not valid JSON or YAML") from error
     if not isinstance(spec, dict) or not str(spec.get("openapi", "")).startswith("3."):
         raise SpecError("Only OpenAPI 3.x documents are supported")
-    paths = spec.get("paths")
-    if not isinstance(paths, dict):
+    if not isinstance(spec.get("paths"), dict):
         raise SpecError("The OpenAPI document has no paths")
+    return spec
+
+
+def parse_operations(text: str) -> list[Operation]:
+    """List the operations with an ID. The ``servers`` list is deliberately ignored."""
     return [
         Operation(method.upper(), path)
-        for path, item in paths.items()
+        for path, item in load_spec(text)["paths"].items()
         if PATH_PARAMETER.search(str(path)) and isinstance(item, dict)
         for method in METHODS
         if method in item

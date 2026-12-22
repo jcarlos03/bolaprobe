@@ -3,6 +3,7 @@
 Unknown keys are errors: a typo such as ``pubic: true`` must not silently change a result.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,17 +16,29 @@ from bolaprobe.openapi import PATH_PARAMETER
 from bolaprobe.verdict import SENSITIVITY
 
 MARKER = "{{marker}}"
+OBJECT_ID = "{{id}}"
+UNFINISHED = "CHANGE_ME"
 
 
 class ConfigError(Exception):
     """The configuration is missing something or contradicts itself."""
 
 
+class ConfigLoader(yaml.SafeLoader):
+    """Safe YAML that keeps an unquoted 2026-01-31 as text, since JSON has no date type."""
+
+
+ConfigLoader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 @dataclass(frozen=True)
 class Create:
     path: str
     body: Any
-    id_field: str = "id"
+    id_field: str | None = "id"  # None when the client chooses the ID, with {{id}} in the body
 
 
 @dataclass(frozen=True)
@@ -58,13 +71,22 @@ class Config:
     resources: list[Resource]
 
 
-def fill_marker(value: Any, marker: str) -> Any:
-    """Replace the marker placeholder everywhere in a request body."""
+def fill(value: Any, placeholder: str, text: str) -> Any:
+    """Replace a placeholder everywhere in a request body."""
     if isinstance(value, dict):
-        return {key: fill_marker(child, marker) for key, child in value.items()}
+        return {key: fill(child, placeholder, text) for key, child in value.items()}
     if isinstance(value, list):
-        return [fill_marker(child, marker) for child in value]
-    return value.replace(MARKER, marker) if isinstance(value, str) else value
+        return [fill(child, placeholder, text) for child in value]
+    return value.replace(placeholder, text) if isinstance(value, str) else value
+
+
+def _unfinished(value: Any, where: str) -> list[str]:
+    """Places where a generated file still needs a person to fill something in."""
+    if isinstance(value, dict):
+        return [p for k, v in value.items() for p in _unfinished(v, f"{where}.{k}".lstrip("."))]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in _unfinished(v, f"{where}[{i}]")]
+    return [where] if isinstance(value, str) and UNFINISHED in value else []
 
 
 def _mapping(value: Any, where: str, required: set[str], optional: set[str] = frozenset()) -> dict:
@@ -90,8 +112,12 @@ def _object_id(value: Any, where: str) -> str | int:
 
 
 def _marked_body(value: Any, where: str) -> Any:
-    if fill_marker(value, "") == value:
+    if fill(value, MARKER, "") == value:
         raise ConfigError(f"{where} must contain {MARKER} in a text field")
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise ConfigError(f"{where} has a value that cannot be sent as JSON") from error
     return value
 
 
@@ -114,10 +140,15 @@ def _resource(raw: Any, where: str) -> Resource:
     update = {}
     if "create" in data:
         inner = _mapping(data["create"], f"{where}.create", {"path", "body"}, {"id_field"})
+        id_field = _text(inner.get("id_field", "id"), f"{where}.create.id_field")
+        if fill(inner["body"], OBJECT_ID, "") != inner["body"]:
+            if "id_field" in inner:
+                raise ConfigError(f"{where}.create needs either id_field or {OBJECT_ID}, not both")
+            id_field = None
         create = Create(
             path=_text(inner["path"], f"{where}.create.path"),
             body=_marked_body(inner["body"], f"{where}.create.body"),
-            id_field=_text(inner.get("id_field", "id"), f"{where}.create.id_field"),
+            id_field=id_field,
         )
         raw_update = _mapping(data.get("update", {}), f"{where}.update", set(), {"put", "patch"})
         update = {
@@ -147,7 +178,7 @@ def _resource(raw: Any, where: str) -> Resource:
 
 def load_config(file: Path, env: Mapping[str, str]) -> Config:
     try:
-        raw = yaml.safe_load(file.read_text(encoding="utf-8"))
+        raw = yaml.load(file.read_text(encoding="utf-8"), ConfigLoader)  # noqa: S506
     except (OSError, UnicodeDecodeError) as error:
         raise ConfigError(f"Cannot read {file}") from error
     except yaml.YAMLError as error:
@@ -155,6 +186,8 @@ def load_config(file: Path, env: Mapping[str, str]) -> Config:
 
     keys = {"target", "openapi", "authorized_hosts", "users", "resources"}
     data = _mapping(raw, "The configuration", keys)
+    if unfinished := _unfinished(data, ""):
+        raise ConfigError(f"Replace {UNFINISHED} in: {', '.join(unfinished)}")
 
     hosts = data["authorized_hosts"]
     if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
@@ -167,6 +200,8 @@ def load_config(file: Path, env: Mapping[str, str]) -> Config:
         token = env.get(_text(variable, f"users.{name}.token_env"))
         if not token:
             raise ConfigError(f"Environment variable {variable} is not set (token for user {name})")
+        if not all("!" <= character <= "~" for character in token):
+            raise ConfigError(f"{variable} has spaces or characters that a token cannot contain")
         loaded.append(User(name, token))
     if loaded[0].token == loaded[1].token:
         raise ConfigError("Users A and B have the same token; two different accounts are needed")

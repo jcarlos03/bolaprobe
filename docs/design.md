@@ -21,6 +21,10 @@ Out of scope for v1: web interface, AI, other vulnerability classes.
 Every created object carries a random marker. User B never sends A's marker, so finding it
 in B's response proves that B received A's data.
 
+Some APIs let the client choose the ID, such as a book identified by its title. The `{{id}}`
+placeholder covers them. It is a different value from the marker because an error that repeats
+the ID back to B is not a leak.
+
 Objects that cannot be created, such as a profile, are configured with an ID and a private
 field. Only reads are tested on them, so the tool never modifies an object it did not create.
 
@@ -31,7 +35,7 @@ object. Without the second one, an expired token for B would look like good secu
 
 | What B gets when reading A's object | Result |
 |---|---|
-| A's marker, whatever the status code | `VULNERABLE` |
+| A's marker, in the body or a header, whatever the status code | `VULNERABLE` |
 | 403, 404 or 410 while A can still read it | `OK` |
 | 2xx without any of A's data (an error inside a 200) | `OK` |
 | 2xx with some of A's fields but not the marker | `REVIEW` |
@@ -46,6 +50,8 @@ Each test uses objects made only for that test.
    would prove nothing, so the result is `INCONCLUSIVE`.
 2. B attempts it on another of A's objects.
 3. A reads that object again. **The verdict comes from what A sees, not from B's status code.**
+   This also happens when B's request gets no answer, because the API may have carried it out
+   before the connection was lost.
 4. At the end the tool deletes what it created and lists anything left behind.
 
 ## Severity
@@ -61,7 +67,8 @@ or `high` sensitivity moves one level down or up. This is a triage order, not a 
 - `--dry-run` prints the plan without contacting the API under test, except to download the
   OpenAPI file when it is configured as a URL.
 - Tokens come from environment variables and are redacted from the report.
-- The HTML report escapes everything that came from the API.
+- The HTML report escapes everything that came from the API. The JSON output leaves response
+  bodies out.
 
 ## Modules
 
@@ -73,7 +80,8 @@ or `high` sensitivity moves one level down or up. This is a triage order, not a 
 | `evidence.py` | Search and compare response bodies |
 | `verdict.py` | Turn evidence into a verdict (pure functions) and assign severity |
 | `scanner.py` | Run controls and attacks, clean up |
-| `report.py` | Terminal and HTML output |
+| `report.py` | Terminal, HTML and JSON output |
+| `starter.py` | Draft a configuration from an OpenAPI file |
 | `demo/` | One API with a vulnerable and a fixed mode |
 
 ## Limits of v1

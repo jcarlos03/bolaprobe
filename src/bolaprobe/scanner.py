@@ -6,7 +6,7 @@ from typing import Any
 from urllib.parse import quote
 
 from bolaprobe.client import ProbeError, Reply, ScopedClient, Step, User
-from bolaprobe.config import Config, ConfigError, Resource, fill_marker
+from bolaprobe.config import MARKER, OBJECT_ID, Config, ConfigError, Resource, fill
 from bolaprobe.evidence import contains_value
 from bolaprobe.openapi import PATH_PARAMETER, Operation
 from bolaprobe.verdict import Severity, Verdict, judge_read, judge_write, severity_for
@@ -24,6 +24,8 @@ class Finding:
     reason: str
     severity: Severity | None = None
     steps: list[Step] = field(default_factory=list)
+    resource: Resource | None = None
+    evidence: Any = None  # The private or written value, highlighted in the report
 
 
 @dataclass(frozen=True)
@@ -119,31 +121,37 @@ class Scanner:
     def _run_test(self, test: PlannedTest) -> Finding:
         method, path = test.operation.method, test.operation.path
         if test.skip_reason:
-            return Finding(method, path, test.action, Verdict.SKIPPED, test.skip_reason)
-        first_step = len(self.client.log)
+            return Finding(
+                method, path, test.action, Verdict.SKIPPED, test.skip_reason, resource=test.resource
+            )
+        first_step, evidence = len(self.client.log), None
         try:
             if test.resource.existing:
-                verdict, reason = self._read_existing(test.resource)
+                verdict, reason, evidence = self._read_existing(test.resource)
             else:
                 self._check_attacker(test.resource)
                 if method == "GET":
-                    verdict, reason = self._read_created(test.resource)
+                    verdict, reason, evidence = self._read_created(test.resource)
                 else:
-                    verdict, reason = self._write(test.resource, method)
+                    verdict, reason, evidence = self._write(test.resource, method)
         except ProbeError as error:
             verdict, reason = Verdict.INCONCLUSIVE, str(error)
         severity = None
         if verdict is Verdict.VULNERABLE:
             severity = severity_for(method, test.resource.sensitivity)
         steps = self.client.log[first_step:]
-        return Finding(method, path, test.action, verdict, reason, severity, steps)
+        return Finding(
+            method, path, test.action, verdict, reason, severity, steps, test.resource, evidence
+        )
 
     # Building blocks
 
     def _create(self, resource: Resource, user: User) -> OwnedObject:
         marker, recipe = new_marker(), resource.create
+        chosen_id = f"test-{secrets.token_hex(8)}"
+        body = fill(fill(recipe.body, MARKER, marker), OBJECT_ID, chosen_id)
         try:
-            reply = self.client.send(user, "POST", recipe.path, fill_marker(recipe.body, marker))
+            reply = self.client.send(user, "POST", recipe.path, body)
         except ProbeError:
             self.leftovers.append(
                 f"POST {recipe.path} got no answer; it may have created an object"
@@ -154,7 +162,7 @@ class Scanner:
                 f"Control failed: user {user.name} could not create the {resource.name} "
                 f"(HTTP {reply.status})."
             )
-        object_id = get_field(reply.body, recipe.id_field)
+        object_id = get_field(reply.body, recipe.id_field) if recipe.id_field else chosen_id
         # "." and ".." would point to a different URL.
         usable = isinstance(object_id, (str, int)) and not isinstance(object_id, bool)
         if not usable or object_id in ("", ".", ".."):
@@ -190,12 +198,12 @@ class Scanner:
 
     # Tests
 
-    def _read_created(self, resource: Resource) -> tuple[Verdict, str]:
+    def _read_created(self, resource: Resource) -> tuple[Verdict, str, Any]:
         target = self._create(resource, self.a)
         owner = self._read_own(target)
         return self._attack_read(resource, target.path, target.id, target.marker, owner)
 
-    def _read_existing(self, resource: Resource) -> tuple[Verdict, str]:
+    def _read_existing(self, resource: Resource) -> tuple[Verdict, str, Any]:
         existing = resource.existing
         path = object_path(resource, existing.id)
         owner = self.client.send(self.a, "GET", path)
@@ -221,25 +229,37 @@ class Scanner:
 
     def _attack_read(
         self, resource: Resource, path: str, object_id: Any, private_value: Any, owner: Reply
-    ) -> tuple[Verdict, str]:
-        attacker = self.client.send(self.b, "GET", path)
-        after = self.client.send(self.a, "GET", path)
+    ) -> tuple[Verdict, str, Any]:
+        attacker = self.client.send(self.b, "GET", path, phase="attack")
+        after = self.client.send(self.a, "GET", path, phase="check")
         anonymous = None
         if contains_value(attacker, private_value) and not resource.public:
-            anonymous = self.client.send(None, "GET", path)
-        return judge_read(
+            anonymous = self.client.send(None, "GET", path, phase="check")
+        verdict, reason = judge_read(
             private_value, object_id, owner, attacker, after, anonymous, resource.public
         )
+        return verdict, reason, private_value
 
-    def _write(self, resource: Resource, method: str) -> tuple[Verdict, str]:
-        def attempt(user: User, target: OwnedObject) -> tuple[Reply, str | None, Reply]:
-            """Write as ``user``, then read the object as its owner."""
+    def _write(self, resource: Resource, method: str) -> tuple[Verdict, str, Any]:
+        def attempt(user: User, target: OwnedObject) -> tuple[Reply | None, str | None, Reply]:
+            """Write as ``user``, then read the object as its owner.
+
+            The object is read even if the write got no answer, because the API may have
+            carried it out before the connection was lost.
+            """
             marker = body = None
+            attack = user is self.b
             if method != "DELETE":
                 marker = new_marker()
-                body = fill_marker(resource.update[method], marker)
-            reply = self.client.send(user, method, target.path, body)
-            after = self.client.send(self.a, "GET", target.path)
+                body = fill(resource.update[method], MARKER, marker)
+                body = fill(body, OBJECT_ID, str(target.id))
+            try:
+                phase = "attack" if attack else "control"
+                reply = self.client.send(user, method, target.path, body, phase)
+            except ProbeError:
+                reply = None
+            phase = "check" if attack else "control"
+            after = self.client.send(self.a, "GET", target.path, phase=phase)
             if after.status in GONE:
                 self.created.remove(target)  # Nothing to clean up, and its ID may be reused.
             return reply, marker, after
@@ -250,13 +270,15 @@ class Scanner:
         if not worked:
             raise ProbeError(
                 f"Control failed: {method} had no visible effect for user A, the owner "
-                f"(HTTP {reply.status})."
+                f"({f'HTTP {reply.status}' if reply else 'no answer'})."
             )
 
         target = self._create(resource, self.a)
         before, before_again = self._read_own(target), self._read_own(target)
         reply, marker, after = attempt(self.b, target)
-        return judge_write(target.marker, marker, before, before_again, reply, after)
+        verdict, reason = judge_write(target.marker, marker, before, before_again, reply, after)
+        landed = marker and contains_value(after, marker)
+        return verdict, reason, marker if landed else target.marker
 
     def _clean_up(self) -> None:
         for item in self.created:
@@ -265,7 +287,7 @@ class Scanner:
                 self.leftovers.append(description)
                 continue
             try:
-                reply = self.client.send(item.owner, "DELETE", item.path)
+                reply = self.client.send(item.owner, "DELETE", item.path, phase="cleanup")
             except ProbeError:
                 self.leftovers.append(description)
                 continue

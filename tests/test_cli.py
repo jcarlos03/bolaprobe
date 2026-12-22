@@ -1,9 +1,13 @@
+import json
+
 import pytest
-from conftest import TOKENS
+import yaml
+from conftest import DEMO, TOKENS
 
 from bolaprobe import cli
 from bolaprobe.client import Step
-from bolaprobe.report import render_html, render_text
+from bolaprobe.config import Resource
+from bolaprobe.report import excerpt, render_html, render_json, render_text
 from bolaprobe.scanner import Finding
 from bolaprobe.verdict import Severity, Verdict
 
@@ -80,10 +84,17 @@ def test_exit_code(verdicts, code):
 HOSTILE = '<script>alert(1)</script>"\x1b[31m'
 
 
-def hostile_finding():
-    steps = [Step("B", "GET", "/x/1", 200, f"{HOSTILE} secret-token {'x' * 5000}")]
+def hostile_finding(evidence=HOSTILE):
+    body = f"{HOSTILE} secret-token {'x' * 5000}"
+    steps = [
+        Step("B", "GET", "/x/1", 200, body, "attack", HOSTILE, (("x-note", HOSTILE),)),
+        Step("A", "GET", "/x/1", 200, body, "check"),
+    ]
     path = "/x/{id}" + HOSTILE
-    return Finding("GET", path, "-", Verdict.VULNERABLE, HOSTILE, Severity.HIGH, steps)
+    resource = Resource(path, HOSTILE)
+    return Finding(
+        "GET", path, "-", Verdict.VULNERABLE, HOSTILE, Severity.HIGH, steps, resource, evidence
+    )
 
 
 def test_html_report_escapes_api_content_and_hides_tokens():
@@ -103,3 +114,51 @@ def test_no_color_when_output_is_not_a_terminal_or_is_disabled(monkeypatch):
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setenv("NO_COLOR", "1")
     assert cli.supports_color() is False
+
+
+def test_excerpt_keeps_the_evidence_in_view():
+    text = excerpt("x" * 5000 + "MARKER" + "y" * 5000, "MARKER")
+    assert "<mark>MARKER</mark>" in text
+    assert len(text) < 1000
+    assert (
+        excerpt('{"mail": "jos\\u00e9@example.test"}', "jos\u00e9@example.test").count("<mark>")
+        == 1
+    )
+    assert excerpt("<b>", None) == "&lt;b&gt;"
+
+
+def test_json_has_results_but_no_response_bodies(serve, demo_config, tmp_path, capsys):
+    file = tmp_path / "results.json"
+    assert cli.main([str(demo_config(serve("vulnerable"))), "--json", str(file)]) == 1
+    text = file.read_text(encoding="utf-8")
+    results = json.loads(text)
+    assert results["findings"][3]["verdict"] == "VULNERABLE"
+    assert results["findings"][3]["severity"] == "critical"
+    assert "bp-" not in text
+    assert "alice" not in text
+    assert json.loads(render_json([], ["x"], "t"))["leftovers"] == ["x"]
+
+
+def test_init_drafts_a_config_that_works_once_completed(serve, tmp_path, monkeypatch, capsys):
+    file = tmp_path / "new.yml"
+    spec = DEMO / "openapi.json"
+    assert cli.main([str(file), "--init", str(spec)]) == 0
+
+    # Unfinished drafts are refused, and existing files are never overwritten.
+    assert cli.main([str(file)]) == 2
+    assert "CHANGE_ME" in capsys.readouterr().err
+    assert cli.main([str(file), "--init", str(spec)]) == 2
+    assert "already exists" in capsys.readouterr().err
+
+    host = serve("vulnerable")
+    draft = yaml.safe_load(file.read_text(encoding="utf-8"))
+    draft |= {"target": f"http://{host}", "authorized_hosts": [host]}
+    order, note, profile, product = draft["resources"]
+    assert (order["name"], note["name"]) == ("order", "note")
+    assert order["create"]["body"] == {"item": "test", "note": "{{marker}}"}
+    assert order["update"]["patch"]["note"] == "{{marker}}"
+    profile["existing"] = {"id": 1, "attacker_id": 2, "private_field": "email"}
+    product |= {"public": True, "existing": {"id": 1, "private_field": "name"}}
+    file.write_text(yaml.safe_dump(draft), encoding="utf-8")
+    assert cli.main([str(file)]) == 1
+    assert "4 VULNERABLE, 5 OK" in capsys.readouterr().out
