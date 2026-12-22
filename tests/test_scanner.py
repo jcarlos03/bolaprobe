@@ -1,0 +1,241 @@
+import json
+import re
+
+import httpx
+import pytest
+from conftest import DEMO, TOKENS
+
+from bolaprobe.client import ScopedClient, User
+from bolaprobe.config import Config, ConfigError, Create, Existing, Resource, load_config
+from bolaprobe.openapi import Operation, parse_operations
+from bolaprobe.scanner import Scanner
+from bolaprobe.verdict import Severity, Verdict
+from demo.api import create_app
+
+ORDER = "/orders/{order_id}"
+NOTE = "/notes/{note_id}"
+SAFE_IN_BOTH_MODES = {
+    ("GET", NOTE): Verdict.OK,
+    ("PUT", NOTE): Verdict.OK,
+    ("DELETE", NOTE): Verdict.OK,
+    ("GET", "/profile/{user_id}"): Verdict.OK,
+    ("GET", "/products/{product_id}"): Verdict.OK,
+    ("POST", "/notes/{note_id}/archive"): Verdict.SKIPPED,
+}
+
+
+def scan_demo(file):
+    config = load_config(file, TOKENS)
+    operations = parse_operations((DEMO / "openapi.json").read_text(encoding="utf-8"))
+    with ScopedClient(config.target, config.authorized_hosts) as client:
+        scanner = Scanner(client, config, operations)
+        return scanner.run(), scanner
+
+
+@pytest.mark.parametrize("mode", ["vulnerable", "fixed"])
+def test_demo(mode, serve, demo_config):
+    findings, scanner = scan_demo(demo_config(serve(mode)))
+    expected = Verdict.VULNERABLE if mode == "vulnerable" else Verdict.OK
+    orders = {(method, ORDER): expected for method in ("GET", "PUT", "PATCH", "DELETE")}
+    assert {(f.method, f.path): f.verdict for f in findings} == orders | SAFE_IN_BOTH_MODES
+    severities = {f.method: f.severity for f in findings if f.verdict is Verdict.VULNERABLE}
+    if mode == "vulnerable":
+        assert severities == {
+            "GET": Severity.HIGH,
+            "PUT": Severity.HIGH,
+            "PATCH": Severity.HIGH,
+            "DELETE": Severity.CRITICAL,
+        }
+    assert scanner.leftovers == []
+
+
+def test_shipped_openapi_file_matches_the_demo():
+    shipped = json.loads((DEMO / "openapi.json").read_text(encoding="utf-8"))
+    assert shipped == create_app(vulnerable=True).openapi()
+
+
+# A tiny in-memory API whose behaviour each test can break in one specific way.
+
+A, B = User("A", "ta"), User("B", "tb")
+ITEM = "/items/{id}"
+CREATED = Resource(
+    ITEM, "item", create=Create("/items", {"v": "{{marker}}"}), update={"PUT": {"v": "{{marker}}"}}
+)
+ALL = [Operation(method, ITEM) for method in ("GET", "PUT", "DELETE")]
+
+
+class FakeApi:
+    def __init__(self, override=None):
+        self.items, self.next_id, self.override, self.requests = {}, 1, override, []
+
+    def __call__(self, request):
+        self.requests.append((request.method, request.url.path))
+        user = {"Bearer ta": "A", "Bearer tb": "B"}.get(request.headers.get("authorization"))
+        if self.override and (response := self.override(self, request, user)):
+            return response
+        if user is None:
+            return httpx.Response(401, json={})
+        if request.method == "POST":
+            item = {"id": self.next_id, "owner": user, **json.loads(request.content)}
+            self.items[str(self.next_id)] = item
+            self.next_id += 1
+            return httpx.Response(201, json=item)
+        key = re.fullmatch(r"/items/([^/]+)", request.url.path)[1]
+        if self.items.get(key, {}).get("owner") != user:
+            return httpx.Response(403, json={})
+        if request.method == "PUT":
+            self.items[key].update(json.loads(request.content))
+        if request.method == "DELETE":
+            del self.items[key]
+            return httpx.Response(204)
+        return httpx.Response(200, json=self.items[key])
+
+    def scan(self, resource=CREATED, operations=ALL):
+        host = "127.0.0.1:1"
+        config = Config(f"http://{host}", "", [host], A, B, [resource])
+        client = ScopedClient(config.target, [host], transport=httpx.MockTransport(self))
+        self.scanner = Scanner(client, config, operations)
+        findings = self.scanner.run()
+        return {f.method: f.verdict for f in findings}, findings
+
+
+def missing_is_404(api, request, user):
+    """Needed for DELETE: the owner must be able to see that the object is gone."""
+    key = request.url.path.rsplit("/", 1)[-1]
+    if user and request.method == "GET" and key not in api.items:
+        return httpx.Response(404, json={})
+    return None
+
+
+def test_safe_fake_api_is_ok_and_left_clean():
+    api = FakeApi(missing_is_404)
+    verdicts, _ = api.scan()
+    assert set(verdicts.values()) == {Verdict.OK}
+    assert api.items == {}
+    assert api.scanner.leftovers == []
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_bad_token_for_b_is_not_reported_as_secure(status):
+    api = FakeApi(lambda api, request, user: httpx.Response(status) if user == "B" else None)
+    verdicts, findings = api.scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert "user B" in findings[0].reason
+
+
+def test_write_control_failure_is_inconclusive():
+    api = FakeApi(
+        lambda api, request, user: httpx.Response(422) if request.method == "PUT" else None
+    )
+    assert api.scan()[0]["PUT"] is Verdict.INCONCLUSIVE
+
+
+def test_connection_lost_mid_scan_is_inconclusive_and_reported():
+    def die(api, request, user):
+        if len(api.requests) > 6:
+            raise httpx.ConnectError("gone")
+
+    api = FakeApi(die)
+    verdicts, _ = api.scan()
+    assert verdicts["DELETE"] is Verdict.INCONCLUSIVE
+    assert api.scanner.leftovers
+
+
+def test_create_that_returns_an_existing_object_is_not_used():
+    def same(api, request, user):
+        if request.method == "POST":
+            api.items["1"] = {"id": 1, "owner": user, **json.loads(request.content)}
+            return httpx.Response(200, json=api.items["1"])
+
+    verdicts, findings = FakeApi(same).scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert "already" in findings[0].reason
+
+
+def test_apis_that_reuse_the_id_of_a_deleted_object_are_supported():
+    def reuse(api, request, user):
+        if request.method == "POST":
+            api.next_id = max(map(int, api.items), default=0) + 1
+        return missing_is_404(api, request, user)
+
+    verdicts, _ = FakeApi(reuse).scan()
+    assert set(verdicts.values()) == {Verdict.OK}
+
+
+@pytest.mark.parametrize("bad_id", ["..", ".", "", None, True, {"a": 1}])
+def test_unusable_ids_are_never_sent(bad_id):
+    api = FakeApi(
+        lambda api, request, user: (
+            httpx.Response(201, json={"id": bad_id}) if request.method == "POST" else None
+        )
+    )
+    verdicts, _ = api.scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert {method for method, _ in api.requests} == {"POST"}
+    assert api.scanner.leftovers
+
+
+def test_ids_are_escaped_in_the_url():
+    seen = []
+
+    def odd_id(api, request, user):
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": f"../admin?x={len(api.requests)}"})
+        seen.append(request.url.raw_path)
+        return httpx.Response(500)
+
+    FakeApi(odd_id).scan()
+    assert seen
+    assert all(raw.startswith(b"/items/..%2Fadmin%3Fx%3D") for raw in seen)
+
+
+def test_objects_without_a_delete_operation_are_listed_as_leftovers():
+    api = FakeApi(missing_is_404)
+    api.scan(operations=ALL[:1])
+    assert len(api.scanner.leftovers) == 2
+
+
+def test_only_created_objects_are_written_to():
+    existing = Resource(ITEM, "item", existing=Existing(1, "v", attacker_id=2))
+    api = FakeApi()
+    api.items = {
+        "1": {"id": 1, "owner": "A", "v": "secret-a"},
+        "2": {"id": 2, "owner": "B", "v": "secret-b"},
+    }
+    verdicts, _ = api.scan(existing)
+    assert verdicts == {"GET": Verdict.OK, "PUT": Verdict.SKIPPED, "DELETE": Verdict.SKIPPED}
+    assert {method for method, _ in api.requests} == {"GET"}
+
+
+def test_private_field_must_distinguish_a_from_b():
+    existing = Resource(ITEM, "item", existing=Existing(1, "v", attacker_id=2))
+    api = FakeApi()
+    api.items = {str(n): {"id": n, "owner": o, "v": "same"} for n, o in ((1, "A"), (2, "B"))}
+    assert api.scan(existing)[0]["GET"] is Verdict.INCONCLUSIVE
+
+
+def test_undeclared_public_data_needs_review():
+    def open_reads(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        if request.method == "GET" and key in api.items:
+            return httpx.Response(200, json=api.items[key])
+
+    assert FakeApi(open_reads).scan()[0]["GET"] is Verdict.REVIEW
+
+
+def test_unsupported_operations_are_skipped_with_a_reason():
+    operations = [
+        *ALL,
+        Operation("PATCH", ITEM),
+        Operation("GET", "/a/{x}/b/{y}"),
+        Operation("GET", "/other/{id}"),
+    ]
+    _, findings = FakeApi(missing_is_404).scan(operations=operations)
+    skipped = [f for f in findings if f.verdict is Verdict.SKIPPED]
+    assert len(skipped) == 3
+    assert all(f.reason for f in skipped)
+
+
+def test_configured_path_must_exist_in_the_openapi_file():
+    with pytest.raises(ConfigError, match="/items"):
+        FakeApi().scan(operations=[Operation("GET", "/typo/{id}")])
