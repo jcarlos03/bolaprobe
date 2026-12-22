@@ -1,18 +1,19 @@
 # bolaprobe
 
-**Finds out whether one API user can read, change or delete another user's data.**
+You open your order in a shop and the address ends in `/orders/12`. You type 13 instead, and there is
+somebody else's order. The shop checked that you were logged in, but never that the order was yours.
 
-You log in to a shop and your order is at `/orders/12`. You change the 12 to a 13 and see
-someone else's order. That flaw is called Broken Object Level Authorization (BOLA, or IDOR), and it is
-[number 1 in the OWASP API Security Top 10 2023](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/).
+The flaw is known as BOLA or IDOR, and it is the first entry in the
+[OWASP API Security Top 10](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/).
+bolaprobe looks for it with two test accounts: it creates something as user A, then tries to read, change and
+delete it as user B.
 
-bolaprobe reads the API's OpenAPI file, creates test data as user A, and tries to reach it as user B.
+![Report of a scan: B could read, replace, change and delete A's orders, but not A's notes or profile](docs/images/report-vulnerable.png)
 
-![Report of the vulnerable demo API: four vulnerable operations, with the requests that prove the DELETE flaw](docs/images/report-vulnerable.png)
+## Running it on the demo
 
-## Try it
-
-The repository includes a demo API with a vulnerable and a fixed mode. You need Python 3.12 or newer.
+There is a small shop API in this repository that can run with the flaw or without it. With Python 3.12
+or later:
 
 ```console
 git clone https://github.com/jcarlos03/bolaprobe
@@ -23,114 +24,100 @@ pip install -e ".[demo]"
 python -m demo --mode vulnerable
 ```
 
-Open a second terminal in the same folder, activate the environment and run the scan. These tokens are
-fake and only work in the demo.
+Leave it running. In another terminal, with the environment activated:
 
 ```powershell
-# PowerShell
-$env:BOLAPROBE_TOKEN_A = "demo-token-alice"
+$env:BOLAPROBE_TOKEN_A = "demo-token-alice"     # Linux and macOS: export BOLAPROBE_TOKEN_A=demo-token-alice
 $env:BOLAPROBE_TOKEN_B = "demo-token-bob"
 bolaprobe demo/bolaprobe.yml --html report.html
 ```
 
-```bash
-# Linux and macOS
-export BOLAPROBE_TOKEN_A=demo-token-alice BOLAPROBE_TOKEN_B=demo-token-bob
-bolaprobe demo/bolaprobe.yml --html report.html
+It should find four vulnerable operations. Stop the demo, start it with `--mode fixed`, scan again and they
+are [all blocked](docs/images/report-fixed.png). What changes between the two is one ownership check, in the
+`find_order` function of [demo/api.py](demo/api.py).
+
+## Why not just look at the status code
+
+Because APIs say 200 when they mean no, and sometimes say no after doing the work.
+
+So when A creates an object, bolaprobe hides a random value in it. If that value turns up in something B
+receives, B has read A's data. For writes, A opens the object again after B's attempt, and what A finds there
+decides the result.
+
+A and B also have to pass a control first. B must be able to read an object of their own, for example.
+Without that, an expired token would make any API look safe.
+
+Some cases that were wrong at first or needed special care, each with its own test:
+
+- The private value leaks in a response header while the body looks harmless.
+- B's delete works, but the connection drops before the answer arrives.
+- The API reuses the ID of an object that has just been deleted.
+- An error message repeats the ID that B asked for, which is not a leak.
+- The response is nested thousands of levels deep to crash whatever reads it.
+
+When the evidence is not enough, the result is `REVIEW` or `INCONCLUSIVE` instead of a guess. The full rules
+are in the [design notes](docs/design.md).
+
+## Trying it on someone else's API
+
+I also ran it against [VAmPI](https://github.com/erev0s/VAmPI), a well-known practice API written by another
+author, using [this configuration](examples/vampi.yml) (VAmPI commit `9d79f9d`, December 2026):
+
+| VAmPI mode | Reading another user's book | Reading a profile |
+|---|---|---|
+| Vulnerable | `VULNERABLE` | `REVIEW`, anyone can read it without logging in |
+| Secure | `OK` | `REVIEW`, same reason |
+
+It does not catch everything there. VAmPI also lets one user change another's password, and bolaprobe skips
+that operation because there is no way to read a password back and confirm the change.
+
+## Using it on your own API
+
+Use a test environment and two test accounts, since the scan creates, changes and deletes data.
+**Only scan systems that are yours or that you have written permission to test.**
+
+```console
+bolaprobe my-api.yml --init openapi.json
 ```
 
-```text
-GET     /orders/{order_id}        user B reads user A's order     VULNERABLE  high
-PUT     /orders/{order_id}        user B replaces user A's order  VULNERABLE  high
-PATCH   /orders/{order_id}        user B modifies user A's order  VULNERABLE  high
-DELETE  /orders/{order_id}        user B deletes user A's order   VULNERABLE  critical
-GET     /notes/{note_id}          user B reads user A's note      OK
-...
-4 VULNERABLE, 5 OK, 1 SKIPPED
+This drafts a configuration from the OpenAPI file and writes `CHANGE_ME` wherever a person has to decide.
+[The demo configuration](demo/bolaprobe.yml) has comments explaining each part. After that:
+
+```console
+bolaprobe my-api.yml --dry-run
+bolaprobe my-api.yml --html report.html --json results.json
 ```
 
-Restart the demo with `--mode fixed` and the same scan finds
-[no vulnerable operations](docs/images/report-fixed.png). Both modes share their code: the fix is the
-ownership check in `find_order`, in [`demo/api.py`](demo/api.py).
+The first command only shows the plan. The exit code of a scan is 0 if everything tested was OK, 1 if
+something is vulnerable, 2 if there was an error and 3 if a result needs a closer look.
 
-## How it decides
+bolaprobe only connects to the hosts listed in the configuration, asks for confirmation if one is not your own
+computer, does not follow redirects and never modifies an object it did not create. Tokens come from
+environment variables and are removed from the report. API responses are not, so read the HTML before sharing it.
 
-**Whose object is it?** User A creates it, so there is no need to guess. It carries a random marker that B
-never sends. If the marker appears in B's response, B has received A's data.
+## What it cannot do
 
-**Did the write really happen?** After B sends a PUT, PATCH or DELETE, A reads the object again. The result
-depends on what A sees, not on the status code B got.
+It works with OpenAPI 3, JSON, bearer tokens and one ID per path. It knows nothing about roles, groups or
+objects shared on purpose, and it may miss a change that the API applies with a delay. If A and B are the same
+account, the results are meaningless. An `OK` means that this test found nothing, not that the API is secure.
 
-**Could the test itself be wrong?** Control requests run first. A must be able to do the operation, and B must be able to
-read B's own object. Otherwise an expired token would look like good security.
+## Other tools
 
-| Result | Meaning |
-|---|---|
-| `VULNERABLE` | B reached A's data, and the report shows the requests |
-| `OK` | B was stopped, including a 404, or a 200 with an error inside |
-| `REVIEW` | Something looks odd, such as a partial match or data readable without logging in |
-| `INCONCLUSIVE` | A control failed, or B got an unrelated error such as 422 or 500 |
-| `SKIPPED` | Not supported or not configured, with the reason |
+I made this to understand the problem properly, not because nothing existed.
+[Autorize](https://github.com/Quitten/Autorize) is the usual choice if you work with Burp Suite.
+[bola](https://github.com/Mutasem-mk4/bola) learns who owns what from recorded traffic.
+[IDORacle](https://github.com/dc-infosec/IDORacle) confirms writes with planted values and a second read, the same
+principle used here, and credits earlier academic work (BACScan) for it.
+[fuzz-lightyear](https://github.com/Yelp/fuzz-lightyear) and [apidor](https://github.com/bm402/apidor) are worth
+a look too.
 
-Reading and modifying are `high`, deleting is `critical`. Each resource can move one level with
-`sensitivity: low` or `high`. This is a triage order, not a CVSS score.
-
-The reasons behind these choices are in [`docs/design.md`](docs/design.md).
-
-## Test your own API
-
-Copy [`demo/bolaprobe.yml`](demo/bolaprobe.yml), which is commented, and describe how to create each kind of
-object. Use two test accounts in a test environment, because the scan creates, changes and deletes data.
-
-| Option | Effect |
-|---|---|
-| `--html FILE` | Write the HTML report |
-| `--dry-run` | Show the plan without testing anything |
-| `--confirm-host HOST:PORT` | Confirm a target that is not your own computer |
-
-The exit code is 0 when every test that ran is OK, 1 when something is vulnerable, 2 on errors and 3 when a person needs to
-look at the results.
-
-**Only test systems that you own or have written permission to test.** The tool refuses any host
-missing from `authorized_hosts`, does not follow redirects, and only modifies objects it created.
-Tokens are read from environment variables and removed from the report. The report does include API
-responses, so check it before sharing it.
-
-## Limits
-
-- It supports OpenAPI 3.x, JSON bodies, bearer tokens and paths with one ID.
-- It tests B against A, not roles, groups or shared objects.
-- A and B must be different accounts. Two tokens for one account produce false results.
-- An API that applies changes with a delay may look safe, because A reads the object immediately.
-- `OK` means that this test found no flaw. It does not prove that the API is secure.
-- It has been tested against the included demo and simulated faulty APIs, not real-world applications.
-
-## Similar tools
-
-The idea is not new. I built this to learn how to detect the flaw reliably, and these projects are worth knowing:
-
-| Tool | Approach |
-|---|---|
-| [Autorize](https://github.com/Quitten/Autorize) | Burp Suite extension that replays your traffic as another user |
-| [bola](https://github.com/Mutasem-mk4/bola) | Learns who owns what from recorded traffic and compares responses |
-| [IDORacle](https://github.com/dc-infosec/IDORacle) | Confirms write flaws with markers and an owner re-read, the same principle used here. It credits BACScan for the token mechanism |
-| [apidor](https://github.com/bm402/apidor) | Tries request variations using two tokens and a YAML definition |
-| [fuzz-lightyear](https://github.com/Yelp/fuzz-lightyear) | Looks for IDOR with stateful Swagger fuzzing |
-
-bolaprobe is smaller in scope. It starts from an OpenAPI file, needs no proxy or recorded traffic, covers reads and
-writes, and comes with an API to practise on. For testing web applications by hand, Autorize is the more established choice.
-
-## Development
+## Tests
 
 ```console
 pip install -e ".[dev]"
 pytest
-ruff check .
 ```
 
-The tests start both demo modes on a local port and check that every planted flaw is found in the vulnerable one and
-none in the fixed one. They also simulate broken APIs: bad tokens, reused IDs and lost connections.
+They scan both versions of the demo on a local port and a set of simulated APIs that misbehave on purpose.
 
-## License
-
-[MIT](LICENSE)
+[MIT license](LICENSE)

@@ -1,0 +1,25 @@
+# VAmPI (https://github.com/erev0s/VAmPI), an API that is vulnerable on purpose.
+# Its books have no numeric ID: the title chosen by the user identifies them.
+target: http://127.0.0.1:5000
+openapi: openapi3.yml # copy it from openapi_specs/ in the VAmPI repository
+authorized_hosts:
+  - 127.0.0.1:5000
+
+users:
+  A: { token_env: BOLAPROBE_TOKEN_A }
+  B: { token_env: BOLAPROBE_TOKEN_B }
+
+resources:
+  - path: /books/v1/{book_title}
+    name: book
+    create:
+      path: /books/v1
+      body: { book_title: "{{id}}", secret: "{{marker}}" }
+
+  # Anyone can read these profiles, even without logging in.
+  - path: /users/v1/{username}
+    name: profile
+    existing:
+      id: alice
+      attacker_id: bob
+      private_field: email
