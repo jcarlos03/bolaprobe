@@ -143,9 +143,7 @@ class ScopedClient:
         actor = user.name if user else "anonymous"
         headers = {"Authorization": f"Bearer {user.token}"} if user else {}
         try:
-            reply = self._request(
-                method, self.target + path, headers=headers, **({} if body is None else {"json": body})
-            )
+            reply = self._request(method, self.target + path, headers=headers, json=body)
         except ProbeError:
             self.log.append(Step(actor, method, path, None, ""))
             raise

@@ -1,0 +1,46 @@
+# Configuration for the demo API (python -m demo --mode vulnerable).
+target: http://127.0.0.1:8000
+openapi: openapi.json
+
+# Requests to any other host and port are refused.
+authorized_hosts:
+  - 127.0.0.1:8000
+
+# Tokens are read from environment variables, never from this file.
+users:
+  A: { token_env: BOLAPROBE_TOKEN_A } # owner of the data
+  B: { token_env: BOLAPROBE_TOKEN_B } # tries to reach A's data
+
+resources:
+  # {{marker}} becomes a random text that identifies each object.
+  - path: /orders/{order_id}
+    name: order
+    create:
+      path: /orders
+      body: { item: Laptop, note: "{{marker}}" }
+    update:
+      put: { item: Laptop, note: "{{marker}}" }
+      patch: { note: "{{marker}}" }
+
+  - path: /notes/{note_id}
+    name: note
+    create:
+      path: /notes
+      body: { text: "{{marker}}" }
+    update:
+      put: { text: "{{marker}}" }
+
+  # Profiles cannot be created through the API, so existing ones are read.
+  - path: /profile/{user_id}
+    name: profile
+    existing:
+      id: 1 # belongs to A
+      attacker_id: 2 # belongs to B
+      private_field: email
+
+  - path: /products/{product_id}
+    name: product
+    public: true
+    existing:
+      id: 1
+      private_field: name
