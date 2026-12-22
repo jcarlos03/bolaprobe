@@ -31,6 +31,25 @@ def exit_code(findings: Sequence[Finding]) -> int:
     return 3
 
 
+def supports_color() -> bool:
+    """Whether to use colors. Older Windows consoles print the codes unless asked not to."""
+    if not sys.stdout.isatty() or "NO_COLOR" in os.environ:
+        return False
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    enable_virtual_terminal = 0x0004
+    kernel32 = ctypes.windll.kernel32
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno()))
+    mode = wintypes.DWORD()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False
+    return bool(kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal))
+
+
 def read_spec(client: ScopedClient, location: str) -> str:
     if location.startswith(("http://", "https://")):
         return client.fetch(location)
@@ -55,8 +74,7 @@ def scan(config: Config, args: argparse.Namespace) -> int:
                 print(f"Test data that may be left: {item}", file=sys.stderr)
             return 2
 
-    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
-    print(render_text(findings, scanner.leftovers, color))
+    print(render_text(findings, scanner.leftovers, supports_color()))
     if args.html:
         secrets = [config.owner.token, config.attacker.token]
         html = render_html(findings, scanner.leftovers, config.target, secrets)

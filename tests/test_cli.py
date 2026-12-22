@@ -96,3 +96,10 @@ def test_html_report_escapes_api_content_and_hides_tokens():
 def test_terminal_output_drops_control_characters():
     text = render_text([hostile_finding()], [HOSTILE], color=False)
     assert "\x1b" not in text
+
+
+def test_no_color_when_output_is_not_a_terminal_or_is_disabled(monkeypatch):
+    assert cli.supports_color() is False
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert cli.supports_color() is False
