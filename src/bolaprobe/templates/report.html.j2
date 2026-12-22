@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>bolaprobe report</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1b2330; --muted:#5b6675; --line:#dfe3e9;
+          --bad:#b3261e; --warn:#8a5a00; --good:#1a7044; --skip:#5b6675; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12161d; --card:#1a2029; --text:#e6eaf0; --muted:#9aa5b4; --line:#2d3643;
+            --bad:#ff8a80; --warn:#f0b849; --good:#6fd19b; --skip:#9aa5b4; }
+  }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:1000px; margin:0 auto; padding:32px 20px 48px; }
+  h1 { font-size:24px; margin:0; }
+  h2 { font-size:17px; margin:32px 0 8px; }
+  p { margin:4px 0; }
+  .muted { color:var(--muted); }
+  .summary { display:flex; flex-wrap:wrap; gap:8px 28px; margin:20px 0; padding:0; list-style:none; }
+  .summary strong { font-size:26px; margin-right:6px; }
+  .VULNERABLE { color:var(--bad); } .OK { color:var(--good); } .SKIPPED { color:var(--skip); }
+  .REVIEW, .INCONCLUSIVE { color:var(--warn); }
+  .findings { background:var(--card); border:1px solid var(--line); border-radius:8px; }
+  details + details { border-top:1px solid var(--line); }
+  summary { display:grid; grid-template-columns:64px minmax(0,1.3fr) minmax(0,1.5fr) 125px 70px;
+            gap:12px; align-items:baseline; padding:11px 16px; cursor:pointer; overflow-wrap:anywhere; }
+  summary:hover { background:var(--bg); }
+  .method, .path, pre { font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  .method, .verdict { font-weight:650; }
+  .detail { padding:2px 16px 16px; }
+  .steps { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; margin-top:10px; font-size:13px; }
+  th, td { text-align:left; vertical-align:top; padding:6px 10px 6px 0; border-top:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  pre { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  @media (max-width:700px) { summary { grid-template-columns:64px 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Object-level authorization report</h1>
+  <p class="muted">{{ target }} &middot; {{ date }} &middot; bolaprobe {{ version }}</p>
+  <ul class="summary">
+  {% for verdict, count in summary %}
+    <li class="{{ verdict }}"><strong>{{ count }}</strong>{{ verdict }}</li>
+  {% endfor %}
+  </ul>
+  <div class="findings">
+  {% for f in findings %}
+    <details>
+      <summary>
+        <span class="method">{{ f.method }}</span>
+        <span class="path">{{ f.path }}</span>
+        <span>{{ f.action }}</span>
+        <span class="verdict {{ f.verdict }}">{{ f.verdict }}</span>
+        <span>{{ f.severity or "" }}</span>
+      </summary>
+      <div class="detail">
+        <p>{{ f.reason }}</p>
+        {% if f.steps %}
+        <div class="steps"><table>
+          <tr><th>User</th><th>Request</th><th>Status</th><th>Response</th></tr>
+          {% for s in f.steps %}
+          <tr>
+            <td>{{ s.actor }}</td>
+            <td><pre>{{ s.method }} {{ s.path }}</pre></td>
+            <td>{{ s.status or "no answer" }}</td>
+            <td><pre>{{ s.body }}</pre></td>
+          </tr>
+          {% endfor %}
+        </table></div>
+        {% endif %}
+      </div>
+    </details>
+  {% endfor %}
+  </div>
+  {% if leftovers %}
+  <h2>Test data that could not be deleted</h2>
+  <ul>{% for item in leftovers %}<li>{{ item }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if findings | selectattr("verdict", "equalto", "VULNERABLE") | list %}
+  <h2>How to fix it</h2>
+  <p>Check on the server, in every operation that receives an object ID, that the object belongs to
+  the logged-in user or that the user has been given access to it. Hard-to-guess IDs are not a
+  replacement for that check.
+  See OWASP API1:2023, Broken Object Level Authorization.</p>
+  {% endif %}
+  <h2>Reading this report</h2>
+  <p class="muted">Select a row to see the requests behind it. Severity is a triage order, not a CVSS
+  score. OK means that this test found no flaw; it does not prove that the API is secure.</p>
+</main>
+</body>
+</html>
