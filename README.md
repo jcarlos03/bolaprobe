@@ -130,3 +130,7 @@ ruff check .
 
 The tests start both demo modes on a local port and check that every planted flaw is found in the vulnerable one and
 none in the fixed one. They also simulate broken APIs: bad tokens, reused IDs and lost connections.
+
+## License
+
+[MIT](LICENSE)
