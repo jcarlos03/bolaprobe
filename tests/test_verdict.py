@@ -16,9 +16,10 @@ def reply(status, body=None):
 
 
 OWNER = reply(200, ORDER)
+ANONYMOUS_DENIED = Reply(401, "")
 
 
-def read(attacker, after=OWNER, anonymous=None, public=False):
+def read(attacker, after=OWNER, anonymous=ANONYMOUS_DENIED, public=False):
     return judge_read(MARKER, 7, OWNER, attacker, after, anonymous, public)[0]
 
 
@@ -60,8 +61,10 @@ def test_anonymous_access_needs_review_unless_declared_public():
     assert read(OWNER, public=True) is Verdict.OK
 
 
-def judged(attacker, after, marker=ATTACK, sent=None):
-    return judge_write(MARKER, marker, 7, OWNER, OWNER, attacker, after, sent)
+def judged(attacker, after, marker=ATTACK, sent=None, **options):
+    if marker and sent is None:
+        sent = {"note": marker}
+    return judge_write(MARKER, marker, 7, OWNER, OWNER, attacker, after, sent, **options)
 
 
 def write(*args, **kwargs):
@@ -75,8 +78,26 @@ def test_write_that_landed_is_vulnerable_even_if_the_api_said_no(status):
 
 @pytest.mark.parametrize("status", [404, 410])
 def test_an_object_that_is_gone_is_vulnerable(status):
-    verdict, _, effect = judged(reply(204, ""), reply(status, {}), marker=None)
+    verdict, _, effect = judged(
+        reply(204, ""), reply(status, {}), marker=None, confirmed_missing=True
+    )
     assert (verdict, effect) == (Verdict.VULNERABLE, Effect.DELETED)
+
+
+def test_one_missing_read_does_not_confirm_deletion():
+    verdict, _, effect = judged(reply(204, ""), reply(404, {}), marker=None)
+    assert (verdict, effect) == (Verdict.REVIEW, None)
+
+
+def test_unavailable_anonymous_check_preserves_read_evidence():
+    assert read(OWNER, anonymous=None) == Verdict.REVIEW
+    assert read(OWNER, anonymous=reply(503, {})) == Verdict.REVIEW
+    assert read(OWNER, anonymous=reply(429, {})) == Verdict.REVIEW
+
+
+def test_public_data_does_not_make_writes_public_or_hide_errors():
+    assert judged(OWNER, reply(200, ORDER | {"note": ATTACK}), public=True)[2] == Effect.CHANGED
+    assert judged(reply(503, ORDER), OWNER, public=True)[0] == Verdict.INCONCLUSIVE
 
 
 @pytest.mark.parametrize("status", [401, 403])

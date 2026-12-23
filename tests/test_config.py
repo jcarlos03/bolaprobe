@@ -143,3 +143,10 @@ def test_a_file_that_contains_itself_is_explained(tmp_path):
     text = yaml.safe_dump(VALID).replace("      note: '{{marker}}'", "      note: &x [*x]", 1)
     with pytest.raises(ConfigError, match="nested"):
         load(tmp_path, text)
+
+
+@pytest.mark.parametrize("key", [1, False, None])
+def test_body_keys_must_be_strings(tmp_path, key):
+    body = {key: "x", str(key): "{{marker}}"}
+    with pytest.raises(ConfigError, match=r"resources\[0\].create.body.*string"):
+        load(tmp_path, broken(["resources", 0, "create", "body"], body))

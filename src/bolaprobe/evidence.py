@@ -41,6 +41,17 @@ def contains_value(reply: Reply, wanted: Any) -> bool:
     return any(matches(value, wanted) for value in values)
 
 
+def stored_marker(reply: Reply, sent: Any, marker: str) -> bool:
+    """Only a successful read of the marked JSON field can establish persistence."""
+    if not reply.ok or not reply.is_json:
+        return False
+    fields = flatten(reply.body)
+    return any(
+        isinstance(value, str) and marker in value and fields.get(path) == value
+        for path, value in flatten(sent).items()
+    )
+
+
 def shared_fields(owner: Reply, attacker: Reply, object_id: Any, sent: Any = None) -> list[str]:
     """Names of fields holding the same informative value in both responses.
 

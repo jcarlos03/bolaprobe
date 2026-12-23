@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -8,6 +9,7 @@ from conftest import DEMO, TOKENS
 from bolaprobe.client import ScopedClient, User
 from bolaprobe.config import Config, ConfigError, Create, Existing, Resource, load_config
 from bolaprobe.openapi import Operation, parse_operations
+from bolaprobe.report import access_table, render_html, render_json, render_text
 from bolaprobe.scanner import Scanner
 from bolaprobe.verdict import Effect, Severity, Verdict
 from demo.api import create_app
@@ -437,3 +439,178 @@ def test_an_id_made_from_the_marker_is_refused():
     verdicts, findings = FakeApi(slug).scan(operations=ALL[:1])
     assert verdicts["GET"] is Verdict.INCONCLUSIVE
     assert "marker" in findings[0].reason
+
+
+@pytest.mark.parametrize("source", ["header", "unrelated", "error"])
+def test_reflected_marker_does_not_authorize_cleanup(source):
+    old = {"owner": "B", "id": 88, "v": "preexisting"}
+
+    def reflect(api, request, user):
+        if request.method == "POST":
+            api.marker = json.loads(request.content)["v"]
+            return httpx.Response(200, json={"id": 88})
+        if request.method == "GET":
+            if source == "error":
+                return httpx.Response(503, json={"v": api.marker})
+            data = old | ({"debug": api.marker} if source == "unrelated" else {})
+            return httpx.Response(200, json=data, headers={"x-last-note": api.marker})
+
+    api = FakeApi(reflect)
+    api.items["88"] = old.copy()
+    verdicts, _ = api.scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert api.items == {"88": old}
+    assert api.requests == [("POST", "/items"), ("GET", "/items/88")]
+    assert api.scanner.leftovers
+
+
+def test_error_with_marker_cannot_validate_a_session():
+    def expire(api, request, user):
+        if user == "B" and request.url.path == "/items/2":
+            api.expired = True
+        elif user == "B" and getattr(api, "expired", False):
+            return httpx.Response(503, headers={"x-last": api.items["1"]["v"]})
+
+    verdicts, _ = FakeApi(expire).scan(operations=ALL[:1])
+    assert verdicts["GET"] == Verdict.INCONCLUSIVE
+
+
+def test_changed_object_with_old_marker_in_header_is_left_alone():
+    def replace_before_cleanup(api, request, user):
+        if request.url.path == "/items/2" and user == "B" and request.method == "GET":
+            api.old = api.items["2"]["v"]
+            api.items["2"]["v"] = "replacement"
+        if (
+            request.url.path == "/items/2"
+            and user == "A"
+            and request.method == "GET"
+            and hasattr(api, "old")
+        ):
+            return httpx.Response(200, json=api.items["2"], headers={"x-old": api.old})
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(replace_before_cleanup)
+    verdicts, _ = api.scan(operations=[ALL[0], ALL[2]])
+    assert verdicts["GET"] == Verdict.INCONCLUSIVE
+    assert ("DELETE", "/items/2") not in api.requests
+    assert api.items["2"]["v"] == "replacement"
+    assert len(api.scanner.leftovers) == 1
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_missing_after_denied_delete_is_not_a_confirmed_deletion(temporary):
+    def hide(api, request, user):
+        key = request.url.path.split("/")[-1]
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            api.hidden = key
+            return httpx.Response(403)
+        if request.method == "GET" and key == getattr(api, "hidden", None):
+            if temporary:
+                api.hidden = None
+            return httpx.Response(404)
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(hide)
+    _, findings = api.scan()
+    last = findings[-1]
+    assert last.effect is None
+    assert last.verdict == (Verdict.OK if temporary else Verdict.REVIEW)
+    assert [s.status for s in last.steps if s.phase == "check"] == [404, 200 if temporary else 404]
+    assert bool(api.items) == bool(api.scanner.leftovers) == (not temporary)
+
+
+def test_cleanup_rechecks_temporary_absence_after_delete():
+    def reject(api, request, user):
+        if request.method == "DELETE" and request.url.path == "/items/1":
+            api.hidden = True
+            return httpx.Response(200, json={"error": "denied"})
+        if getattr(api, "hidden", False):
+            api.hidden = False
+            return httpx.Response(404)
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(reject)
+    api.scan()
+    assert list(api.items) == ["1"]
+    assert len(api.scanner.leftovers) == 1
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_echo_in_diagnostics_cannot_prove_a_write(status):
+    def echo(api, request, user):
+        if user == "B" and request.method == "PUT":
+            api.echo = json.loads(request.content)["v"]
+            return httpx.Response(403)
+        if getattr(api, "echo", None):
+            marker, api.echo = api.echo, None
+            return httpx.Response(status, json={"debug": marker}, headers={"x-last": marker})
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(echo).scan()
+    assert findings[1].verdict in (Verdict.REVIEW, Verdict.INCONCLUSIVE)
+    assert findings[1].effect is None
+
+
+def test_timeout_after_private_response_keeps_evidence():
+    def disclose(api, request, user):
+        key = request.url.path.split("/")[-1]
+        if user == "B" and request.method == "DELETE" and api.items[key]["owner"] == "A":
+            api.lost = True
+            return httpx.Response(403, json=api.items[key])
+        if getattr(api, "lost", False):
+            api.lost = False
+            raise httpx.ReadTimeout("lost")
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(disclose).scan()
+    last = findings[-1]
+    assert (last.verdict, last.effect) == (Verdict.VULNERABLE, Effect.LEAKED)
+    assert "unknown" in last.reason
+    assert last.evidence and last.evidence in last.steps[-2].body
+
+
+@pytest.mark.parametrize("lost", ["anonymous", "owner"])
+def test_read_evidence_survives_a_failed_control(lost):
+    def interrupt(api, request, user):
+        if user == "B" and request.url.path == "/items/2":
+            api.disclosed = True
+            return httpx.Response(200, json=api.items["2"])
+        if getattr(api, "disclosed", False) and user == (None if lost == "anonymous" else "A"):
+            raise httpx.ReadTimeout("lost")
+
+    _, findings = FakeApi(interrupt).scan(operations=ALL[:1])
+    result = findings[0]
+    assert result.verdict == (Verdict.REVIEW if lost == "anonymous" else Verdict.VULNERABLE)
+    assert result.evidence and "B received" in result.reason
+    if lost == "anonymous":
+        assert "anonymous" in result.reason
+
+
+def test_public_copy_in_a_denial_does_not_imply_a_leak():
+    def public(api, request, user):
+        item = api.items.get(request.url.path.split("/")[-1])
+        if item and request.method == "GET":
+            return httpx.Response(200, json=item)
+        if item and item["owner"] == "A" and user == "B" and request.method == "DELETE":
+            return httpx.Response(403, json=item)
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(public).scan(resource=replace(CREATED, public=True))
+    assert findings[0].effect == Effect.PUBLIC
+    assert findings[-1].verdict == Verdict.OK
+    assert findings[-1].effect is None
+    assert access_table(findings)[0]["cells"]["DELETE"]["answer"] == "no"
+
+
+def test_unexpected_deletion_is_consistent_across_outputs():
+    def remove(api, request, user):
+        if request.method == "PUT" and user == "B":
+            del api.items[request.url.path.split("/")[-1]]
+            return httpx.Response(204)
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(remove).scan()
+    assert "deletes" in render_text(findings, [], False)
+    assert json.loads(render_json(findings, [], "demo"))["findings"][1]["effect"] == "deleted"
+    assert access_table(findings)[0]["cells"]["PUT"]["answer"] == "deleted"
+    assert ">deleted</a>" in render_html(findings, [], "demo")

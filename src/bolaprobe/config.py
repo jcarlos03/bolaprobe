@@ -83,11 +83,16 @@ def fill(value: Any, placeholder: str, text: str) -> Any:
 def _unfinished(value: Any, where: str) -> list[str]:
     """Places where a generated file still needs a person to fill something in."""
     if isinstance(value, dict):
-        children = {f"{where}.{key}".lstrip("."): child for key, child in value.items()}
-        names = [path for path, key in zip(children, value, strict=True) if UNFINISHED in str(key)]
-        return names + [
-            p for path, v in children.items() if path not in names for p in _unfinished(v, path)
-        ]
+        pending = []
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ConfigError(f"{where or 'The configuration'} requires string field names")
+            path = f"{where}.{key}" if where else key
+            if UNFINISHED in key:
+                pending.append(path)
+            else:
+                pending.extend(_unfinished(child, path))
+        return pending
     if isinstance(value, list):
         return [p for i, v in enumerate(value) for p in _unfinished(v, f"{where}[{i}]")]
     return [where] if isinstance(value, str) and UNFINISHED in value else []

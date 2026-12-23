@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Any
 
 from bolaprobe.client import Reply
-from bolaprobe.evidence import changed, contains_value, shared_fields
+from bolaprobe.evidence import changed, contains_value, shared_fields, stored_marker
 
 GONE = {404, 410}
 DENIED = {403, *GONE}
@@ -52,7 +52,7 @@ def judge_read(
     object_id: Any,
     owner: Reply,
     attacker: Reply,
-    owner_after: Reply,
+    owner_after: Reply | None,
     anonymous: Reply | None = None,
     public: bool = False,
 ) -> Judgement:
@@ -61,7 +61,10 @@ def judge_read(
         if public:
             reason = "Readable by other users, as declared in the configuration."
             return Verdict.OK, reason, Effect.PUBLIC
-        if anonymous and contains_value(anonymous, private_value):
+        if anonymous is None or not (anonymous.ok or anonymous.status in DENIED | {401}):
+            reason = "B received A's data, but the anonymous access check failed."
+            return Verdict.REVIEW, reason, None
+        if contains_value(anonymous, private_value):
             reason = (
                 "Also readable without logging in: public by design, or missing authentication."
             )
@@ -72,8 +75,10 @@ def judge_read(
     if fields := shared_fields(owner, attacker, object_id):
         return Verdict.REVIEW, _shared(attacker, fields), None
 
+    if owner_after is None:
+        return Verdict.INCONCLUSIVE, "A's follow-up read could not verify the object.", None
     if attacker.status in DENIED:
-        if contains_value(owner_after, private_value):
+        if owner_after.ok and contains_value(owner_after, private_value):
             return Verdict.OK, f"B got {attacker.status} while A can still read the object.", None
         reason = "A could no longer read the object, so the denial is no proof."
         return Verdict.INCONCLUSIVE, reason, None
@@ -95,39 +100,50 @@ def judge_write(
     before: Reply,
     before_again: Reply,
     attacker: Reply | None,
-    after: Reply,
+    after: Reply | None,
     sent: Any = None,
+    *,
+    public: bool = False,
+    confirmed_missing: bool = False,
 ) -> Judgement:
     """Judge B's PUT, PATCH or DELETE by what A sees afterwards.
 
-    B's status code only matters when the object did not change. ``attacker`` is None when
-    the connection was lost: the API may still have carried out the request.
+    A missing response does not erase evidence from the other response.
     """
-    if after.status in GONE:
-        reason = f"After B's request, A gets {after.status} for the object."
+    if after and after.status in GONE and confirmed_missing and (attacker is None or attacker.ok):
+        reason = "A could not find the object on two consecutive reads after B's request."
         return Verdict.VULNERABLE, reason, Effect.DELETED
-    if attacker_marker and contains_value(after, attacker_marker):
+    if after and attacker_marker and stored_marker(after, sent, attacker_marker):
         return Verdict.VULNERABLE, "A now sees the value that B wrote.", Effect.CHANGED
 
-    if not after.ok:
+    modified = after is not None and after.ok and changed(before, before_again, after)
+    if after is None:
+        state = "A's follow-up read got no answer, so the object's state is unknown."
+    elif not after.ok:
         state = f"A got {after.status} when checking the object again, so its state is unknown."
-    elif changed(before, before_again, after):
+    elif modified:
         state = "A's object changed, but not in the way B requested."
     else:
         state = "A's object did not change."
 
-    if attacker and contains_value(attacker, owner_marker):
+    if not public and attacker and contains_value(attacker, owner_marker):
         reason = f"The answer gave B private data that belongs to A. {state}"
         return Verdict.VULNERABLE, reason, Effect.LEAKED
-    if after.status == 403:
-        reason = "After B's request, A gets 403 for the object. That does not show who caused it."
+    if after is None:
+        return Verdict.INCONCLUSIVE, state, None
+    if after.status in DENIED:
+        reason = f"A got {after.status} after B's request. That does not show who caused it."
         return Verdict.REVIEW, reason, None
     if not after.ok:
         return Verdict.INCONCLUSIVE, state, None
-    if changed(before, before_again, after):
+    if modified:
         return Verdict.REVIEW, state, None
     if attacker is None:
         return Verdict.INCONCLUSIVE, f"B's request got no answer. {state}", None
+    if public and attacker.is_json and attacker.body == before.body:
+        if not (attacker.ok or attacker.status in DENIED):
+            return Verdict.INCONCLUSIVE, _unrelated(attacker), None
+        return Verdict.OK, "B received the declared public data. A's object did not change.", None
     if fields := shared_fields(before, attacker, object_id, sent):
         return Verdict.REVIEW, _shared(attacker, fields), None
     if attacker.ok or attacker.status in DENIED:

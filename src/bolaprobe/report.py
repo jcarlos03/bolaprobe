@@ -1,6 +1,7 @@
 """Terminal and HTML output. Everything that comes from the API is treated as hostile."""
 
 import json
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
@@ -94,7 +95,7 @@ def render_plan(tests: Sequence[PlannedTest]) -> str:
             lines.append(f"  A sends {method} to the first one, to check that it works")
             lines.append(f"  B sends {method} to the second one, then A reads it again")
     lines += ["", "B also creates or reads one object of its own per resource, as a control."]
-    lines += ["Objects created by the scan are deleted at the end."]
+    lines += ["Cleanup is attempted only for objects with verified test data."]
     created = {t.operation.path for t in tests if not t.skip_reason and t.resource.create}
     deletable = {t.operation.path for t in tests if t.operation.method == "DELETE"}
     if stuck := sorted(created - deletable):
@@ -108,6 +109,8 @@ def redact(text: str, secrets: Sequence[str]) -> str:
     """Remove the tokens, also as they are written inside a URL or a JSON text."""
     forms = set()
     for secret in secrets:
+        if not secret:
+            continue
         in_json = json.dumps(secret)[1:-1]
         forms |= {secret, in_json, in_json.replace("/", "\\/"), quote(secret), quote(secret, "")}
     for form in sorted(forms, key=len, reverse=True):  # One token may contain the other.
@@ -123,20 +126,41 @@ def redact_all(
     def clean(text: str) -> str:
         return redact(text, secrets)
 
+    def clean_body(text: str) -> str:
+        # Normalize individual JSON strings, including keys, before masking. This also
+        # works for deeply nested bodies without recursively parsing the entire document.
+        def mask(match: re.Match[str]) -> str:
+            raw = match.group()
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                return raw
+            masked = clean(value)
+            return json.dumps(masked) if masked != value else raw
+
+        if "\\u" in text or "\\/" in text:
+            text = re.sub(r'"(?:[^"\\]|\\.)*+"', mask, text)
+        return clean(text)
+
     def clean_step(step: Step) -> Step:
         headers = tuple((clean(name), clean(value)) for name, value in step.headers)
         return replace(
             step,
             path=clean(step.path),
-            body=clean(step.body),
-            sent=clean(step.sent),
+            body=clean_body(step.body),
+            sent=clean_body(step.sent),
             headers=headers,
         )
 
     def clean_finding(finding: Finding) -> Finding:
         evidence = finding.evidence
+        resource = finding.resource
+        if resource:
+            resource = replace(resource, name=clean(resource.name), path=clean(resource.path))
         return replace(
             finding,
+            path=clean(finding.path),
+            resource=resource,
             action=clean(finding.action),
             reason=clean(finding.reason),
             steps=[clean_step(step) for step in finding.steps],
@@ -168,9 +192,12 @@ def access_table(findings: Sequence[Finding]) -> list[dict[str, Any]]:
             row = rows.setdefault(
                 finding.path, {"name": finding.resource.name, "path": finding.path, "cells": {}}
             )
+            answer = EFFECT_ANSWERS.get(finding.effect, ANSWERS[finding.verdict])
+            if finding.effect is Effect.DELETED and finding.method != "DELETE":
+                answer = "deleted"
             row["cells"][finding.method] = {
                 "number": number,
-                "answer": EFFECT_ANSWERS.get(finding.effect, ANSWERS[finding.verdict]),
+                "answer": answer,
                 "verdict": finding.verdict,
             }
     return list(rows.values())

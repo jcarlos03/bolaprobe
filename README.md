@@ -40,9 +40,9 @@ are [all blocked](docs/images/report-fixed.png). What changes between the two is
 
 Because APIs say 200 when they mean no, and sometimes say no after doing the work.
 
-So when A creates an object, bolaprobe hides a random value in it. If that value turns up in something B
-receives, B has read A's data. For writes, A opens the object again after B's attempt, and what A finds there
-decides the result.
+When A creates an object, bolaprobe puts a random value in one of its fields. Seeing that value in a
+response header proves that B received it. To confirm that a write persisted, the owner must read back
+the exact marked value at the same location in a successful JSON response.
 
 A and B also have to pass a control first. B must be able to read an object of their own, for example, and
 again after being blocked. Without that, an expired token would make any API look safe.
@@ -51,10 +51,12 @@ Some cases that were wrong at first or needed special care, each with its own te
 
 - The private value leaks in a response header while the body looks harmless.
 - B's delete works, but the connection drops before the answer arrives.
+- A temporary 404 disappears on the next read. The tool checks again before reporting a deletion.
 - The API reuses the ID of an object that has just been deleted.
 - A create request returns the ID of an older object. An early version would have deleted that object while
-  cleaning up. Now nothing is changed until the owner has read this scan's random value in it.
-- B's delete is refused, but the refusal includes A's data. That is a leak, not a deletion.
+  cleaning up. A marker echoed only in a header cannot authorize cleanup.
+- B's delete is refused, but the refusal includes A's private data. The report keeps that evidence
+  even if the owner's follow-up read times out.
 - The API gives A a session cookie, which must not travel with B's requests.
 - An error message repeats the ID that B asked for, which is not a leak.
 - The response is nested thousands of levels deep to crash whatever reads it.
@@ -72,7 +74,7 @@ author, using [this configuration](examples/vampi.yml):
 | Vulnerable | `VULNERABLE` | `REVIEW`, anyone can read it without logging in |
 | Secure | `OK` | `REVIEW`, same reason |
 
-This was commit `9d79f9d` in December 2026, on Windows with Python 3.14 and two new users called alice and bob.
+This earlier run used VAmPI commit `9d79f9d` in December 2026, on Windows with Python 3.14 and two new users called alice and bob.
 VAmPI's pinned packages do not start on that Python version, so I installed Flask 2.2.5 and Werkzeug 2.3.8 and
 left its code alone.
 
@@ -102,16 +104,19 @@ a URL. The exit code of a scan is 0 if everything tested was OK, 1 if
 something is vulnerable, 2 if there was an error and 3 if a result needs a closer look.
 
 bolaprobe only connects to the hosts listed in the configuration, asks for confirmation if one is not your own
-computer, and does not follow redirects or keep cookies. It only changes or deletes an object after finding its
-own random value in it. That cannot protect an older object if your API overwrites it when asked to create a new
-one. Whatever the scan could not delete, or could not confirm as deleted, is listed at the end.
+computer, and does not follow redirects or keep cookies. Before cleanup, the owner checks the marked field
+again. If the check fails, the tool leaves the object alone and lists it for review. These checks cannot
+protect an older object if the create operation overwrites it or another process replaces it between requests.
 
-Tokens come from environment variables and are removed from every output. The rest of what the API answers is
-not, and IDs or responses can contain personal data, so read the results before sharing them.
+Tokens come from environment variables. The tool masks known tokens in report metadata, paths and
+response excerpts, including JSON string escapes. Other encodings and unrelated sensitive data may
+remain. Review all outputs before sharing them.
 
 ## What it cannot do
 
-It works with OpenAPI 3, JSON, bearer tokens and one ID per path. Paths without an ID do not appear in the
+It works with OpenAPI 3, JSON, bearer tokens and one ID per path. If the server renames, wraps or transforms
+the marked field, the tool may be unable to verify it. Two consecutive missing reads are evidence of
+deletion, but a server can also hide an existing object. Paths without an ID do not appear in the
 results at all. It knows nothing about roles, groups or
 objects shared on purpose, and it may miss a change that the API applies with a delay. If A and B are the same
 account, the results are meaningless. An `OK` means that this test found nothing, not that the API is secure.

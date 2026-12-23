@@ -1,4 +1,5 @@
 import json
+import sys
 from urllib.parse import quote
 
 import pytest
@@ -44,6 +45,31 @@ def test_vulnerable_api_exits_1_and_writes_the_report(serve, demo_config, tmp_pa
 def test_fixed_api_exits_0(serve, demo_config, capsys):
     assert cli.main([str(demo_config(serve("fixed")))]) == 0
     assert "VULNERABLE" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("fixed", 0), ("vulnerable", 1)])
+def test_distinct_reports_match_the_demo(mode, expected, serve, demo_config, tmp_path, capsys):
+    cfg = demo_config(serve(mode))
+    html, results = tmp_path / "report.html", tmp_path / "results.json"
+    assert cli.main([str(cfg), "--html", str(html), "--json", str(results)]) == expected
+    page = html.read_text(encoding="utf-8")
+    data = json.loads(results.read_text(encoding="utf-8"))
+    terminal = capsys.readouterr().out
+    assert not data["leftovers"]
+    assert len(data["findings"]) == 10
+    assert all(token not in terminal + page + str(data) for token in TOKENS.values())
+    deletion = next(
+        f for f in data["findings"] if f["method"] == "DELETE" and f["path"].startswith("/orders/")
+    )
+    if expected:
+        assert deletion["effect"] == "deleted"
+        assert [s["status"] for s in deletion["requests"][-2:]] == [404, 404]
+        assert "two consecutive reads" in page
+        assert "4 VULNERABLE, 5 OK, 1 SKIPPED" in terminal
+    else:
+        assert deletion["effect"] is None
+        assert "9 OK, 1 SKIPPED" in terminal
+        assert "Not in the 9 operations tested" in page
 
 
 def test_dry_run_sends_nothing(demo_config, capsys, monkeypatch):
@@ -249,3 +275,39 @@ def test_the_plan_warns_about_objects_that_will_stay():
     read, delete = (PlannedTest(Operation(m, "/x/{id}"), resource, None) for m in ("GET", "DELETE"))
     assert "will stay" in render_plan([read])
     assert "will stay" not in render_plan([read, delete])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows filename rules")
+@pytest.mark.parametrize("alias", ["report.", "report ", "report. ", "dir./report"])
+def test_ambiguous_windows_outputs_are_rejected(alias, tmp_path, demo_config, monkeypatch):
+    monkeypatch.setattr("httpx.Client.request", lambda *a, **k: pytest.fail("unexpected request"))
+    cfg = demo_config("127.0.0.1:9")
+    (tmp_path / "dir").mkdir()
+    report = tmp_path / "report"
+    assert cli.main([str(cfg), "--html", str(report), "--json", str(tmp_path / alias)]) == 2
+    assert not report.exists()
+
+
+def test_escaped_tokens_and_metadata_are_removed():
+    token = "private-example"
+    path = f"/{token}/{{id}}"
+    body = r'{"private\u002dexample":"priv\u0061te-example"}'
+    step = Step("A", "GET", path, 200, body, sent=body)
+    item = Finding("GET", path, "-", Verdict.OK, "", steps=[step], resource=Resource(path, token))
+    findings, left = redact_all([item], [], [token])
+    assert json.loads(findings[0].steps[0].body) == {"[REDACTED]": "[REDACTED]"}
+    for output in (
+        render_html(findings, left, "demo"),
+        render_json(findings, left, "demo"),
+        render_text(findings, left, False),
+    ):
+        assert token not in output and r"priv\u0061te" not in output
+
+
+def test_plan_and_errors_redact_tokens(demo_config, capsys, monkeypatch):
+    cfg = demo_config("127.0.0.1:9")
+    monkeypatch.setenv("BOLAPROBE_TOKEN_A", "orders")
+    assert cli.main([str(cfg), "--dry-run"]) == 0
+    assert "orders" not in capsys.readouterr().out
+    assert cli.main([str(cfg), "--html", str(cfg.parent / "orders" / "report")]) == 2
+    assert "orders" not in capsys.readouterr().err

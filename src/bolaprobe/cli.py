@@ -101,6 +101,10 @@ def check_outputs(args: argparse.Namespace, spec: str) -> None:
         [args.config] if spec.startswith(("http://", "https://")) else [args.config, Path(spec)]
     )
     for output in outputs:
+        if sys.platform == "win32" and any(
+            part != ".." and part.endswith((" ", ".")) for part in output.parts
+        ):
+            raise ConfigError(f"Ambiguous Windows output path: {output}")
         if any(same_file(output, file) for file in inputs):
             raise ConfigError(f"{output} would replace a file that the scan reads")
         if output.is_dir() or not output.resolve().parent.is_dir():
@@ -116,25 +120,26 @@ def scan(config: Config, args: argparse.Namespace) -> int:
         operations = parse_operations(read_spec(client, config.openapi))
         scanner = Scanner(client, config, operations)
         if args.dry_run:
-            print(render_plan(scanner.tests))
+            print(redact(render_plan(scanner.tests), secrets))
             return 0
         try:
             findings = scanner.run()
         except (KeyboardInterrupt, ProbeError) as error:
-            print(f"Error: {error or 'interrupted'}", file=sys.stderr)
+            print(redact(f"Error: {error or 'interrupted'}", secrets), file=sys.stderr)
             for item in scanner.leftovers:
                 print(f"Test data that may be left: {redact(item, secrets)}", file=sys.stderr)
             return 2
 
     findings, leftovers = redact_all(findings, scanner.leftovers, secrets)
+    target = redact(config.target, secrets)
     print(render_text(findings, leftovers, supports_color()))
     if args.html:
-        args.html.write_text(render_html(findings, leftovers, config.target), encoding="utf-8")
-        print(f"\nReport: {args.html} (it shows API responses; read it before sharing it)")
+        args.html.write_text(render_html(findings, leftovers, target), encoding="utf-8")
+        print(f"\nReport: {redact(str(args.html), secrets)} (review responses before sharing)")
     if args.json:
-        text = render_json(findings, leftovers, config.target)
+        text = render_json(findings, leftovers, target)
         args.json.write_text(text, encoding="utf-8")
-        print(f"Results: {args.json}")
+        print(f"Results: {redact(str(args.json), secrets)}")
     return exit_code(findings)
 
 
@@ -163,12 +168,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
+    secrets = []
     try:
         if args.init:
             return write_starter(args.config, args.init)
-        return scan(load_config(args.config, os.environ), args)
+        config = load_config(args.config, os.environ)
+        secrets = [config.owner.token, config.attacker.token]
+        return scan(config, args)
     except (ConfigError, SpecError, ScopeError, ProbeError, OSError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(redact(f"Error: {error}", secrets), file=sys.stderr)
         return 2
 
 
