@@ -13,6 +13,7 @@ import httpx
 from bolaprobe import __version__
 
 NOT_JSON = object()
+MAX_DEPTH = 100
 DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -30,6 +31,25 @@ class User:
     token: str = field(repr=False)
 
 
+def too_deep(value: Any) -> bool:
+    """Whether a body is nested beyond MAX_DEPTH.
+
+    Python's own limit changes with the platform, and so would the verdict. Without a
+    limit, a hostile API could also keep the scanner busy for minutes.
+    """
+    level = [value]
+    for _ in range(MAX_DEPTH):
+        level = [
+            child
+            for node in level
+            if isinstance(node, dict | list)
+            for child in (node.values() if isinstance(node, dict) else node)
+        ]
+        if not level:
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class Reply:
     status: int
@@ -43,9 +63,10 @@ class Reply:
     @cached_property
     def _parsed(self) -> Any:
         try:
-            return json.loads(self.text)
-        except (ValueError, RecursionError):  # A hostile body can be nested thousands of levels.
+            value = json.loads(self.text)
+        except (ValueError, RecursionError):
             return NOT_JSON
+        return NOT_JSON if too_deep(value) else value
 
     @property
     def is_json(self) -> bool:

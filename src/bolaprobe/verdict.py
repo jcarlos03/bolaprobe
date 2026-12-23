@@ -65,7 +65,7 @@ def judge_read(
         if fields:
             return Verdict.REVIEW, f"B received fields that match A's object: {', '.join(fields)}."
         if attacker.text and not attacker.is_json:
-            return Verdict.REVIEW, "B got a successful response that is not JSON."
+            return Verdict.REVIEW, "B got a successful response that could not be read as JSON."
         return Verdict.OK, f"B got {attacker.status}, but the response has none of A's data."
 
     return Verdict.INCONCLUSIVE, f"B got {attacker.status}, which does not show an access check."

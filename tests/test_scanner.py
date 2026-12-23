@@ -268,15 +268,18 @@ def test_a_write_whose_answer_is_lost_is_still_checked(carried_out, expected):
     assert verdicts == {"GET": Verdict.OK, "PUT": expected, "DELETE": expected}
 
 
-def test_deeply_nested_responses_do_not_stop_the_scan():
-    deep = "[" * 100_000 + "]" * 100_000
-
+# Python parses 500 levels on every platform, but whether it parses 100,000 depends on the stack.
+@pytest.mark.parametrize("depth", [500, 100_000])
+@pytest.mark.parametrize("leaks", [True, False])
+def test_deeply_nested_responses_get_the_same_verdict_everywhere(depth, leaks):
     def nested(api, request, user):
         item = api.items.get(request.url.path.rsplit("/", 1)[-1])
         if user == "B" and item and item["owner"] == "A":
-            return httpx.Response(200, text=deep)
+            core = json.dumps(item) if leaks else ""
+            return httpx.Response(200, text="[" * depth + core + "]" * depth)
 
-    assert FakeApi(nested).scan(operations=ALL[:1])[0]["GET"] is Verdict.REVIEW
+    expected = Verdict.VULNERABLE if leaks else Verdict.REVIEW
+    assert FakeApi(nested).scan(operations=ALL[:1])[0]["GET"] is expected
 
 
 @pytest.mark.parametrize("checks_owner", [True, False])
