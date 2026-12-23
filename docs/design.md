@@ -26,19 +26,28 @@ placeholder covers them. It is a different value from the marker because an erro
 the ID back to B is not a leak.
 
 Objects that cannot be created, such as a profile, are configured with an ID and a private
-field. Only reads are tested on them, so the tool never modifies an object it did not create.
+field. Only reads are tested on them.
+
+An ID in the answer to a create request does not prove that the object is new, because some APIs
+return an existing one. So the owner reads the object first, and it is only used, changed or
+deleted if this scan's marker is in it. Before the final delete the owner looks again, in case the
+ID belongs to something else by then. What this cannot detect is an API that overwrites an older
+object when asked to create one, which is why the README asks for disposable data.
 
 ## Telling real flaws from false positives
 
 Controls run first: A must be able to read A's object, and B must be able to read B's own
-object. Without the second one, an expired token for B would look like good security.
+object. Without the second one, an expired token for B would look like good security. If B ends
+up blocked, B reads their own object once more, because a session can also expire halfway.
+
+A private field that is part of the object's ID is refused: B already knows it from the URL.
 
 | What B gets when reading A's object | Result |
 |---|---|
 | A's marker, in the body or a header, whatever the status code | `VULNERABLE` |
+| Some of A's fields but not the marker, whatever the status code | `REVIEW` |
 | 403, 404 or 410 while A can still read it | `OK` |
 | 2xx without any of A's data (an error inside a 200) | `OK` |
-| 2xx with some of A's fields but not the marker | `REVIEW` |
 | A's marker, but it is also readable without logging in | `REVIEW`, or `OK` if declared public |
 | Anything else (401, 422, 429, 5xx, redirects) | `INCONCLUSIVE` |
 
@@ -52,11 +61,26 @@ Each test uses objects made only for that test.
 3. A reads that object again. **The verdict comes from what A sees, not from B's status code.**
    This also happens when B's request gets no answer, because the API may have carried it out
    before the connection was lost.
-4. At the end the tool deletes what it created and lists anything left behind.
+4. At the end the tool deletes what it created and reads it again. Anything that is still there,
+   or that cannot be confirmed as deleted, is listed.
+
+What B asked for and what B achieved are kept apart, so that the report never says more than the
+evidence does:
+
+| What the evidence shows after B's request | Result | Effect |
+|---|---|---|
+| A gets 404 or 410 | `VULNERABLE` | `deleted` |
+| A sees the value that B wrote | `VULNERABLE` | `changed` |
+| B's answer has A's marker | `VULNERABLE` | `leaked` |
+| A gets 403 | `REVIEW`, since the cause is unknown | |
+| A sees a different change | `REVIEW` | |
+| B's answer has some of A's fields, other than those B sent | `REVIEW` | |
+| Nothing changed, and B got 2xx, 403, 404 or 410 | `OK` | |
+| Anything else | `INCONCLUSIVE` | |
 
 ## Severity
 
-Reading and modifying start at `high`, deleting at `critical`. A resource marked with `low`
+It depends on the effect. Reading, leaking and modifying start at `high`, deleting at `critical`. A resource marked with `low`
 or `high` sensitivity moves one level down or up. This is a triage order, not a CVSS score.
 
 ## Safety
@@ -64,9 +88,13 @@ or `high` sensitivity moves one level down or up. This is a triage order, not a 
 - Requests go only to `host:port` pairs listed in `authorized_hosts`.
 - A host that is not loopback must also be confirmed on the command line.
 - Redirects, proxy environment variables and the OpenAPI `servers` list are ignored.
+- Cookies are never stored, so a session given to A cannot reach B or the request without a login.
 - `--dry-run` prints the plan without contacting the API under test, except to download the
   OpenAPI file when it is configured as a URL.
-- Tokens come from environment variables and are redacted from the report.
+- Tokens come from environment variables and are redacted from every output, also when the API
+  returns them inside a URL or a JSON text.
+- Output files that would replace the configuration, the OpenAPI file or each other are refused
+  before the scan starts.
 - The HTML report escapes everything that came from the API. The JSON output leaves response
   bodies out.
 
@@ -87,4 +115,6 @@ or `high` sensitivity moves one level down or up. This is a triage order, not a 
 ## Limits of v1
 
 OpenAPI 3.x, JSON bodies, bearer tokens, one ID in the path, and B attacking A only.
-Operations outside those limits are reported as `SKIPPED` so coverage is not overstated.
+Operations with an ID in the path that fall outside those limits are reported as `SKIPPED`. Paths
+without an ID, and the HEAD and OPTIONS methods, are not listed at all, so the report does not
+cover the whole contract.

@@ -44,14 +44,18 @@ So when A creates an object, bolaprobe hides a random value in it. If that value
 receives, B has read A's data. For writes, A opens the object again after B's attempt, and what A finds there
 decides the result.
 
-A and B also have to pass a control first. B must be able to read an object of their own, for example.
-Without that, an expired token would make any API look safe.
+A and B also have to pass a control first. B must be able to read an object of their own, for example, and
+again after being blocked. Without that, an expired token would make any API look safe.
 
 Some cases that were wrong at first or needed special care, each with its own test:
 
 - The private value leaks in a response header while the body looks harmless.
 - B's delete works, but the connection drops before the answer arrives.
 - The API reuses the ID of an object that has just been deleted.
+- A create request returns the ID of an older object. An early version would have deleted that object while
+  cleaning up. Now nothing is changed until the owner has read this scan's random value in it.
+- B's delete is refused, but the refusal includes A's data. That is a leak, not a deletion.
+- The API gives A a session cookie, which must not travel with B's requests.
 - An error message repeats the ID that B asked for, which is not a leak.
 - The response is nested thousands of levels deep to crash whatever reads it.
 
@@ -61,19 +65,24 @@ are in the [design notes](docs/design.md).
 ## Trying it on someone else's API
 
 I also ran it against [VAmPI](https://github.com/erev0s/VAmPI), a well-known practice API written by another
-author, using [this configuration](examples/vampi.yml) (VAmPI commit `9d79f9d`, December 2026):
+author, using [this configuration](examples/vampi.yml):
 
 | VAmPI mode | Reading another user's book | Reading a profile |
 |---|---|---|
 | Vulnerable | `VULNERABLE` | `REVIEW`, anyone can read it without logging in |
 | Secure | `OK` | `REVIEW`, same reason |
 
+This was commit `9d79f9d` in December 2026, on Windows with Python 3.14 and two new users called alice and bob.
+VAmPI's pinned packages do not start on that Python version, so I installed Flask 2.2.5 and Werkzeug 2.3.8 and
+left its code alone.
+
 It does not catch everything there. VAmPI also lets one user change another's password, and bolaprobe skips
 that operation because there is no way to read a password back and confirm the change.
 
 ## Using it on your own API
 
-Use a test environment and two test accounts, since the scan creates, changes and deletes data.
+Use a test environment with data you can afford to lose and two test accounts, since the scan creates, changes
+and deletes objects.
 **Only scan systems that are yours or that you have written permission to test.**
 
 ```console
@@ -88,16 +97,22 @@ bolaprobe my-api.yml --dry-run
 bolaprobe my-api.yml --html report.html --json results.json
 ```
 
-The first command only shows the plan. The exit code of a scan is 0 if everything tested was OK, 1 if
+The first command shows the plan without testing anything, although it does download the OpenAPI file if you gave
+a URL. The exit code of a scan is 0 if everything tested was OK, 1 if
 something is vulnerable, 2 if there was an error and 3 if a result needs a closer look.
 
 bolaprobe only connects to the hosts listed in the configuration, asks for confirmation if one is not your own
-computer, does not follow redirects and never modifies an object it did not create. Tokens come from
-environment variables and are removed from the report. API responses are not, so read the HTML before sharing it.
+computer, and does not follow redirects or keep cookies. It only changes or deletes an object after finding its
+own random value in it. That cannot protect an older object if your API overwrites it when asked to create a new
+one. Whatever the scan could not delete, or could not confirm as deleted, is listed at the end.
+
+Tokens come from environment variables and are removed from every output. The rest of what the API answers is
+not, and IDs or responses can contain personal data, so read the results before sharing them.
 
 ## What it cannot do
 
-It works with OpenAPI 3, JSON, bearer tokens and one ID per path. It knows nothing about roles, groups or
+It works with OpenAPI 3, JSON, bearer tokens and one ID per path. Paths without an ID do not appear in the
+results at all. It knows nothing about roles, groups or
 objects shared on purpose, and it may miss a change that the API applies with a delay. If A and B are the same
 account, the results are meaningless. An `OK` means that this test found nothing, not that the API is secure.
 
