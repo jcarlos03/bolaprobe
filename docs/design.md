@@ -77,7 +77,7 @@ Each test uses objects made only for that test.
    before the connection was lost.
 4. If A gets 404 or 410 twice, A creates and reads another object and then looks for the first
    one again. That tells a deletion from an API that has stopped finding things for a moment. If
-   the new object was given the same ID, there is no way to know, so the result is `REVIEW`.
+   the new object was given the same ID, as SQLite often does, the first one is no longer there.
 5. At the end the tool deletes what it created and reads it again. Anything that is still there,
    or that cannot be confirmed as deleted, is listed.
 
@@ -86,7 +86,7 @@ evidence does:
 
 | What the evidence shows after B's request | Result | Effect |
 |---|---|---|
-| A gets 404 or 410 three times, but can find a new object | `VULNERABLE` | `deleted` |
+| A keeps getting 404 or 410, but can find a new object | `VULNERABLE` | `deleted` |
 | A finds the value that B wrote, in its field | `VULNERABLE` | `changed` |
 | B's answer has A's marker, and B cannot read it elsewhere | `VULNERABLE` | `leaked` |
 | A gets 403, or cannot find a new object either | `REVIEW`, since the cause is unknown | |

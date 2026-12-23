@@ -533,6 +533,29 @@ def test_temporary_absence_after_a_rejection_is_not_a_deletion(misses):
     assert not api.items and not api.scanner.leftovers
 
 
+@pytest.mark.parametrize("status", [204, 403])
+def test_a_deletion_is_found_even_if_the_next_object_gets_the_same_id(status):
+    """SQLite gives a new row the ID of the last one deleted, unless told otherwise."""
+
+    def reuse(api, request, user):
+        key = request.url.path.split("/")[-1]
+        if request.method == "POST":
+            api.next_id = max(map(int, api.items), default=0) + 1
+            api.reused = str(api.next_id) == getattr(api, "deleted", None)
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            del api.items[key]
+            api.deleted = key
+            return httpx.Response(status)
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(reuse)
+    _, findings = api.scan()
+    assert api.reused
+    assert (findings[-1].verdict, findings[-1].effect) == (Verdict.VULNERABLE, Effect.DELETED)
+    assert api.items == {}
+    assert api.scanner.leftovers == []
+
+
 def test_replacement_after_two_misses_is_left_untouched():
     def swap(api, request, user):
         key = request.url.path.split("/")[-1]

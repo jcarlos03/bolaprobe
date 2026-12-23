@@ -373,9 +373,9 @@ class Scanner:
             except ProbeError:
                 return missing, False
             if control.path == target.path:
-                # Only the new record is eligible for cleanup at this address.
+                # A has just read the new object at this address, so the old one is gone.
                 keep = False
-                return missing, False
+                return missing, True
             try:
                 latest = self.client.send(target.owner, "GET", target.path, phase="check")
             except ProbeError:
