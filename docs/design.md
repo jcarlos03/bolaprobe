@@ -94,7 +94,8 @@ counts as a leak. Being public to read never makes a write acceptable.
 ## Severity
 
 It depends on the effect. Reading, leaking and modifying start at `high`, deleting at `critical`.
-A resource marked with `low` or `high` sensitivity moves one level down or up. This is a triage order, not a CVSS score.
+A resource marked with `low` or `high` sensitivity moves one level down or up.
+This is a triage order, not a CVSS score.
 
 ## Safety
 

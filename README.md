@@ -122,7 +122,8 @@ results at all. If the API gives the field with the random value a different nam
 `INCONCLUSIVE`. An object that the API hides from its owner for good looks the same as a deleted one.
 
 It knows nothing about roles, groups or objects shared on purpose, and it may miss a change that the API applies
-with a delay. If A and B are the same account, the results are meaningless. An `OK` means that this test found nothing, not that the API is secure.
+with a delay. If A and B are the same account, the results are meaningless. An `OK` means that this test found
+nothing, not that the API is secure.
 
 ## Other tools
 
