@@ -116,7 +116,7 @@ def judge_write(
         answer = f"B got {attacker.status}" if attacker else "B got no answer"
         reason = f"{answer}, and A can no longer find this object, although A can find others."
         return Verdict.VULNERABLE, reason, Effect.DELETED
-    if after and attacker_marker and stored_marker(after, sent, attacker_marker):
+    if after and attacker_marker and stored_marker(after, sent, attacker_marker, object_id):
         return Verdict.VULNERABLE, "A now sees the value that B wrote.", Effect.CHANGED
 
     modified = after is not None and after.ok and changed(before, before_again, after)

@@ -441,7 +441,9 @@ def test_an_id_made_from_the_marker_is_refused():
     assert "marker" in findings[0].reason
 
 
-@pytest.mark.parametrize("source", ["header", "unrelated", "error"])
+@pytest.mark.parametrize(
+    "source", ["header", "unrelated", "error", "meta", "ambiguous", "list", "wrong_id"]
+)
 def test_reflected_marker_does_not_authorize_cleanup(source):
     old = {"owner": "B", "id": 88, "v": "preexisting"}
 
@@ -452,6 +454,15 @@ def test_reflected_marker_does_not_authorize_cleanup(source):
         if request.method == "GET":
             if source == "error":
                 return httpx.Response(503, json={"v": api.marker})
+            echo = {"v": api.marker}
+            if source == "meta":
+                return httpx.Response(200, json={"data": old, "meta": {"last_request": echo}})
+            if source == "ambiguous":
+                return httpx.Response(200, json={"data": old, "item": echo})
+            if source == "list":
+                return httpx.Response(200, json=[old, echo])
+            if source == "wrong_id":
+                return httpx.Response(200, json={"data": {"id": 99, **echo}})
             data = old | ({"debug": api.marker} if source == "unrelated" else {})
             return httpx.Response(200, json=data, headers={"x-last-note": api.marker})
 
@@ -497,27 +508,69 @@ def test_changed_object_with_old_marker_in_header_is_left_alone():
     assert len(api.scanner.leftovers) == 1
 
 
-@pytest.mark.parametrize("temporary", [True, False])
-def test_only_a_lasting_absence_after_a_rejection_is_a_deletion(temporary):
-    """B gets 403 both times. What decides is whether A can find the object again."""
+@pytest.mark.parametrize("misses", [1, 2])
+def test_temporary_absence_after_a_rejection_is_not_a_deletion(misses):
+    """Recheck the original object after the independent control."""
 
     def hide(api, request, user):
         key = request.url.path.split("/")[-1]
         if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
             api.hidden = key
+            api.remaining = misses
             return httpx.Response(403)
         if request.method == "GET" and key == getattr(api, "hidden", None):
-            if temporary:
-                api.hidden = None
-            return httpx.Response(404)
+            if api.remaining:
+                api.remaining -= 1
+                return httpx.Response(404)
         return missing_is_404(api, request, user)
 
     api = FakeApi(hide)
     _, findings = api.scan()
     last = findings[-1]
-    assert last.effect is (None if temporary else Effect.DELETED)
-    assert last.verdict is (Verdict.OK if temporary else Verdict.VULNERABLE)
-    assert [s.status for s in last.steps if s.phase == "check"] == [404, 200 if temporary else 404]
+    assert last.effect is None
+    assert last.verdict is Verdict.OK
+    assert [s.status for s in last.steps if s.phase == "check"] == [404] * misses + [200]
+    assert not api.items and not api.scanner.leftovers
+
+
+def test_replacement_after_two_misses_is_left_untouched():
+    def swap(api, request, user):
+        key = request.url.path.split("/")[-1]
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            api.hidden, api.remaining = key, 2
+            api.items[key]["v"] = "replacement"
+            return httpx.Response(403)
+        if request.method == "GET" and key == getattr(api, "hidden", None) and api.remaining:
+            api.remaining -= 1
+            return httpx.Response(404)
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(swap)
+    _, findings = api.scan()
+    assert findings[-1].verdict == Verdict.REVIEW
+    assert api.items[api.hidden]["v"] == "replacement"
+    assert len(api.scanner.leftovers) == 1
+    assert api.requests.count(("DELETE", f"/items/{api.hidden}")) == 1
+
+
+def test_timeout_on_final_read_keeps_original_for_cleanup():
+    def interrupt(api, request, user):
+        key = request.url.path.split("/")[-1]
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            api.hidden, api.reads = key, 0
+            return httpx.Response(403)
+        if request.method == "GET" and key == getattr(api, "hidden", None):
+            api.reads += 1
+            if api.reads <= 2:
+                return httpx.Response(404)
+            if api.reads == 3:
+                raise httpx.ReadTimeout("lost")
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(interrupt)
+    _, findings = api.scan()
+    assert findings[-1].verdict == Verdict.INCONCLUSIVE
+    assert not api.items and not api.scanner.leftovers
 
 
 def test_cleanup_rechecks_temporary_absence_after_delete():

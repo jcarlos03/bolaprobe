@@ -41,23 +41,33 @@ def contains_value(reply: Reply, wanted: Any) -> bool:
     return any(matches(value, wanted) for value in values)
 
 
-def stored_marker(reply: Reply, sent: Any, marker: str) -> bool:
-    """Whether the object that was read has the marker in the field where it was sent.
+def stored_marker(reply: Reply, sent: Any, marker: str, object_id: str | int) -> bool:
+    """Verify one record. Never use an echoed request in metadata as proof of ownership."""
+    if not reply.ok or not reply.is_json:
+        return False
+    expected = {
+        path: value
+        for path, value in flatten(sent).items()
+        if path and isinstance(value, str) and marker in value
+    }
+    if not expected:
+        return False
 
-    Finding it anywhere is enough to say that somebody received it, but not to say that this
-    object is ours: an API can repeat the last request in a header or an error. Fields are
-    matched by name, because many APIs answer {"data": {...}} to a plain request.
-    """
-
-    def names(body: Any) -> set[str]:
-        found = set()
-        for path, value in flatten(body).items():
-            keys = [part for part in path if isinstance(part, str)]
-            if keys and isinstance(value, str) and marker in value:
-                found.add(keys[-1])
-        return found
-
-    return reply.ok and reply.is_json and bool(names(sent) & names(reply.body))
+    record = reply.body
+    if isinstance(record, dict):
+        wrappers = [record[k] for k in ("data", "item") if isinstance(record.get(k), dict | list)]
+        if wrappers:
+            if len(wrappers) != 1 or any(path[0] in record for path in expected):
+                return False
+            record = wrappers[0]
+    if isinstance(record, list) and len(record) == 1:
+        record = record[0]
+    if not isinstance(record, dict):
+        return False
+    if "id" in record and str(record["id"]) != str(object_id):
+        return False
+    fields = flatten(record)
+    return all(fields.get(path) in (value, f"<p>{value}</p>") for path, value in expected.items())
 
 
 def shared_fields(owner: Reply, attacker: Reply, object_id: Any, *known: Any) -> list[str]:

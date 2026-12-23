@@ -52,12 +52,11 @@ Some cases that were wrong at first or needed special care, each with its own te
 - The private value leaks in a response header while the body looks harmless.
 - B's delete works, but the connection drops before the answer arrives.
 - B's delete works, but the API answers 403 or 500.
-- A gets a 404 that is gone on the next read, so nothing was deleted. A looks twice, and then checks that a new
-  object can be found.
+- A gets two temporary 404s. After checking a separate object, A reads the original again and finds it intact.
 - The API reuses the ID of an object that has just been deleted.
 - A create request returns the ID of an older object. An early version would have deleted that object while
-  cleaning up. Now the owner must first find the random value in the same field where it was sent. Seeing it
-  in a header or an error message is not enough.
+  cleaning up. Now the owner checks the marked field inside a single record. A copy of the request in
+  response metadata cannot establish ownership.
 - B's delete is refused, but the refusal includes A's data. That is a leak, not a deletion.
 - An API that wraps its answers in `{"data": ...}`. One fix for the cases above broke this one.
 - The API gives A a session cookie, which must not travel with B's requests.
@@ -118,8 +117,9 @@ the results before sharing them.
 ## What it cannot do
 
 It works with OpenAPI 3, JSON, bearer tokens and one ID per path. Paths without an ID do not appear in the
-results at all. If the API gives the field with the random value a different name when it is read, the result is
-`INCONCLUSIVE`. An object that the API hides from its owner for good looks the same as a deleted one.
+results at all. Ownership checks support a single JSON record, optionally inside `data`, `item` or a
+single-element list. Ambiguous records and renamed fields can leave test data for manual review.
+An object hidden throughout all the checks can look like a deleted one.
 
 It knows nothing about roles, groups or objects shared on purpose, and it may miss a change that the API applies
 with a delay. If A and B are the same account, the results are meaningless. An `OK` means that this test found

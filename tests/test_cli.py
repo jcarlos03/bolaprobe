@@ -63,7 +63,17 @@ def test_distinct_reports_match_the_demo(mode, expected, serve, demo_config, tmp
     )
     if expected:
         assert deletion["effect"] == "deleted"
-        assert "404" in str(deletion["requests"])
+        requests = deletion["requests"]
+        attempt = next(
+            i
+            for i, step in enumerate(requests)
+            if step["user"] == "B" and step["method"] == "DELETE"
+        )
+        original = requests[attempt]["path"]
+        checks = requests[attempt + 1 :]
+        assert [step["status"] for step in checks if step["path"] == original] == [404, 404, 404]
+        assert checks[-1]["path"] == original
+        assert checks[-2]["path"] != original and checks[-2]["status"] == 200
         assert "no longer find" in page
         assert "4 VULNERABLE, 5 OK, 1 SKIPPED" in terminal
     else:
@@ -229,6 +239,11 @@ def test_a_token_that_contains_the_other_one_is_removed_whole():
 
 def test_url_escapes_are_removed_in_either_case():
     assert redact("/x/ab%2Fcd /x/ab%2fcd", ["ab/cd"]) == "/x/[REDACTED] /x/[REDACTED]"
+
+
+def test_mixed_escape_case_preserves_the_case_of_literal_characters():
+    text = "Demo%2fx%2By Demo%2Fx%2by demo%2Fx%2By"
+    assert redact(text, ["Demo/x+y"]) == "[REDACTED] [REDACTED] demo%2Fx%2By"
 
 
 @pytest.mark.parametrize("option", ["--html", "--json"])

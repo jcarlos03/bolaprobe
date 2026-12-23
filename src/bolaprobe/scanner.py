@@ -77,7 +77,7 @@ class OwnedObject:
 
     def verified(self, reply: Reply) -> bool:
         marker, body = self.last_write or (self.marker, self.sent)
-        return stored_marker(reply, body, marker)
+        return stored_marker(reply, body, marker, self.id)
 
     @property
     def path(self) -> str:
@@ -363,13 +363,28 @@ class Scanner:
             reply = self.client.send(item.owner, "GET", item.path, phase=phase)
         return reply
 
-    def _can_find_a_new_one(self, resource: Resource) -> bool:
-        """Tell an object that was deleted from an API that has stopped finding anything."""
+    def _confirm_absence(self, target: OwnedObject, missing: Reply) -> tuple[Reply | None, bool]:
+        """Check the original again after the control and retain uncertain cleanup entries."""
+        self.created.remove(target)  # The control may be assigned the same ID.
+        keep = True
         try:
-            self._create(resource, self.a)
-        except ProbeError:
-            return False
-        return True
+            try:
+                control, _ = self._create(target.resource, self.a)
+            except ProbeError:
+                return missing, False
+            if control.path == target.path:
+                # Only the new record is eligible for cleanup at this address.
+                keep = False
+                return missing, False
+            try:
+                latest = self.client.send(target.owner, "GET", target.path, phase="check")
+            except ProbeError:
+                return None, False
+            keep = latest.status not in GONE
+            return latest, not keep
+        finally:
+            if keep:
+                self.created.append(target)
 
     def _write(self, resource: Resource, method: str) -> tuple[Judgement, Any]:
         def attempt(
@@ -396,7 +411,7 @@ class Scanner:
                 after = self._read_state(target, phase)
             except ProbeError:
                 after = None
-            if after and marker and stored_marker(after, body, marker):
+            if after and marker and stored_marker(after, body, marker, target.id):
                 target.last_write = (marker, body)
             return reply, marker, body, after
 
@@ -419,10 +434,9 @@ class Scanner:
         reply, marker, body, after = attempt(self.b, target)
         others_found = False
         if after and after.status in GONE:
-            self.created.remove(target)  # Its ID may be reused by the next object.
-            others_found = self._can_find_a_new_one(resource)
-            if not others_found:
-                self.created.append(target)
+            after, others_found = self._confirm_absence(target, after)
+            if after and marker and stored_marker(after, body, marker, target.id):
+                target.last_write = (marker, body)
         judgement = judge_write(
             target.marker,
             marker,

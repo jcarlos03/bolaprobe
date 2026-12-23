@@ -112,11 +112,14 @@ def redact(text: str, secrets: Sequence[str]) -> str:
         if not secret:
             continue
         in_json = json.dumps(secret)[1:-1]
-        forms |= {secret, in_json, in_json.replace("/", "\\/")}
-        for in_url in (quote(secret), quote(secret, "")):
-            forms |= {in_url, re.sub("%..", lambda escape: escape.group().lower(), in_url)}
+        forms |= {secret, in_json, in_json.replace("/", "\\/"), quote(secret), quote(secret, "")}
     for form in sorted(forms, key=len, reverse=True):  # One token may contain the other.
-        text = text.replace(form, "[REDACTED]")
+        if "%" in form:
+            # Only the two hex digits in each escape are case insensitive.
+            pattern = re.sub(r"%[0-9A-Fa-f]{2}", r"(?i:\g<0>)", re.escape(form))
+            text = re.sub(pattern, "[REDACTED]", text)
+        else:
+            text = text.replace(form, "[REDACTED]")
     return text
 
 
