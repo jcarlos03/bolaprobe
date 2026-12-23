@@ -10,7 +10,14 @@ from bolaprobe import __version__
 from bolaprobe.client import ProbeError, ScopedClient, ScopeError
 from bolaprobe.config import Config, ConfigError, load_config
 from bolaprobe.openapi import SpecError, parse_operations
-from bolaprobe.report import render_html, render_json, render_plan, render_text
+from bolaprobe.report import (
+    redact,
+    redact_all,
+    render_html,
+    render_json,
+    render_plan,
+    render_text,
+)
 from bolaprobe.scanner import Finding, Scanner
 from bolaprobe.starter import starter_config
 from bolaprobe.verdict import Verdict
@@ -80,7 +87,31 @@ def write_starter(config: Path, spec: Path) -> int:
     return 0
 
 
+def same_file(one: Path, other: Path) -> bool:
+    try:
+        return one.samefile(other)
+    except OSError:  # At least one does not exist yet.
+        return os.path.normcase(one.resolve()) == os.path.normcase(other.resolve())
+
+
+def check_outputs(args: argparse.Namespace, spec: str) -> None:
+    """Refuse bad output files now, and not after a scan whose results would be lost."""
+    outputs = [file for file in (args.html, args.json) if file]
+    inputs = (
+        [args.config] if spec.startswith(("http://", "https://")) else [args.config, Path(spec)]
+    )
+    for output in outputs:
+        if any(same_file(output, file) for file in inputs):
+            raise ConfigError(f"{output} would replace a file that the scan reads")
+        if output.is_dir() or not output.resolve().parent.is_dir():
+            raise ConfigError(f"Cannot write to {output}")
+    if len(outputs) == 2 and same_file(*outputs):
+        raise ConfigError("--html and --json need two different files")
+
+
 def scan(config: Config, args: argparse.Namespace) -> int:
+    secrets = [config.owner.token, config.attacker.token]
+    check_outputs(args, config.openapi)
     with ScopedClient(config.target, config.authorized_hosts, args.confirm_host) as client:
         operations = parse_operations(read_spec(client, config.openapi))
         scanner = Scanner(client, config, operations)
@@ -92,17 +123,16 @@ def scan(config: Config, args: argparse.Namespace) -> int:
         except (KeyboardInterrupt, ProbeError) as error:
             print(f"Error: {error or 'interrupted'}", file=sys.stderr)
             for item in scanner.leftovers:
-                print(f"Test data that may be left: {item}", file=sys.stderr)
+                print(f"Test data that may be left: {redact(item, secrets)}", file=sys.stderr)
             return 2
 
-    print(render_text(findings, scanner.leftovers, supports_color()))
+    findings, leftovers = redact_all(findings, scanner.leftovers, secrets)
+    print(render_text(findings, leftovers, supports_color()))
     if args.html:
-        secrets = [config.owner.token, config.attacker.token]
-        html = render_html(findings, scanner.leftovers, config.target, secrets)
-        args.html.write_text(html, encoding="utf-8")
-        print(f"\nReport: {args.html}")
+        args.html.write_text(render_html(findings, leftovers, config.target), encoding="utf-8")
+        print(f"\nReport: {args.html} (it shows API responses; read it before sharing it)")
     if args.json:
-        text = render_json(findings, scanner.leftovers, config.target)
+        text = render_json(findings, leftovers, config.target)
         args.json.write_text(text, encoding="utf-8")
         print(f"Results: {args.json}")
     return exit_code(findings)

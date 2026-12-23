@@ -10,7 +10,7 @@ from typing import Any
 import yaml
 
 from bolaprobe.config import MARKER, OBJECT_ID, UNFINISHED
-from bolaprobe.openapi import PATH_PARAMETER, load_spec
+from bolaprobe.openapi import PATH_PARAMETER, SpecError, load_spec
 
 HEADER = f"""\
 # Draft written by bolaprobe. Check every line and replace {UNFINISHED}.
@@ -27,8 +27,13 @@ MARKER_LENGTH = 19
 MAX_DEPTH = 6
 
 
-def _resolve(spec: dict, schema: Any) -> dict:
-    """Follow local references and merge allOf. Unknown shapes become an empty schema."""
+def _resolve(spec: dict, schema: Any, depth: int = 0) -> dict:
+    """Follow local references and merge allOf.
+
+    Unknown shapes, and references that lead back to themselves, become an empty schema.
+    """
+    if depth > MAX_DEPTH:
+        return {}
     for _ in range(MAX_DEPTH):
         reference = schema.get("$ref") if isinstance(schema, dict) else None
         if not isinstance(reference, str):
@@ -44,10 +49,10 @@ def _resolve(spec: dict, schema: Any) -> dict:
             o for o in schema.get(key, []) if isinstance(o, dict) and o.get("type") != "null"
         ]
         if options:
-            return _resolve(spec, options[0]) if "$ref" in options[0] else options[0]
+            return _resolve(spec, options[0], depth + 1) if "$ref" in options[0] else options[0]
     merged = {**schema, "properties": dict(schema.get("properties", {}))}
     for part in schema.get("allOf", []):
-        part = _resolve(spec, part) if isinstance(part, dict) and "$ref" in part else part
+        part = _resolve(spec, part, depth + 1) if "$ref" in part else part
         merged["properties"] |= part.get("properties", {})
         merged["required"] = [*merged.get("required", []), *part.get("required", [])]
     return merged
@@ -151,11 +156,15 @@ def _resource(spec: dict, path: str, item: dict) -> dict:
 def starter_config(text: str, location: str) -> str:
     """Draft a configuration for every path that has one ID and can be read."""
     spec = load_spec(text)
-    resources = [
-        _resource(spec, path, item)
-        for path, item in spec["paths"].items()
-        if len(PATH_PARAMETER.findall(str(path))) == 1 and isinstance(item, dict) and "get" in item
-    ]
+    resources = []
+    for path, item in spec["paths"].items():
+        if len(PATH_PARAMETER.findall(str(path))) != 1:
+            continue
+        if isinstance(item, dict) and "get" in item:
+            try:
+                resources.append(_resource(spec, path, item))
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise SpecError(f"The description of {path} is not valid OpenAPI") from error
     config = {
         "target": f"http://{UNFINISHED}",
         "openapi": location,

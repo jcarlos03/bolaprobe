@@ -1,7 +1,9 @@
 import json
 
+import pytest
 import yaml
 
+from bolaprobe.openapi import SpecError, load_spec
 from bolaprobe.starter import starter_config
 
 
@@ -90,3 +92,24 @@ def test_circular_references_end():
     for name in schemas:
         reference = {"$ref": f"#/components/schemas/{name}"}
         assert draft({"/n": {"post": post(reference)}, "/n/{id}": {"get": {}}}, schemas)
+
+
+@pytest.mark.parametrize("key", ["anyOf", "oneOf", "allOf"])
+def test_references_that_come_back_through_a_combination_end(key):
+    reference = {"$ref": "#/components/schemas/Loop"}
+    schemas = {"Loop": {key: [reference, {"type": "string"}]}}
+    (item,) = draft({"/n": {"post": post(reference)}, "/n/{id}": {"get": {}}}, schemas)
+    assert "CHANGE_ME" in item["create"]["body"]
+
+
+@pytest.mark.parametrize(
+    "schema", [{"properties": ["x"]}, {"type": "object", "properties": {"n": {"enum": 3}}}]
+)
+def test_a_malformed_schema_names_the_path(schema):
+    with pytest.raises(SpecError, match="/n/{id}"):
+        draft({"/n": {"post": post(schema)}, "/n/{id}": {"get": {}}})
+
+
+def test_a_document_nested_too_deeply_is_refused():
+    with pytest.raises(SpecError):
+        load_spec("[" * 200_000 + "]" * 200_000)

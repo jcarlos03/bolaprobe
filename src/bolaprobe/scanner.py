@@ -1,18 +1,28 @@
 """Run the controls and the attacks, then clean up."""
 
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
 from bolaprobe.client import ProbeError, Reply, ScopedClient, Step, User
 from bolaprobe.config import MARKER, OBJECT_ID, Config, ConfigError, Resource, fill
-from bolaprobe.evidence import contains_value
+from bolaprobe.evidence import contains_value, matches
 from bolaprobe.openapi import PATH_PARAMETER, Operation
-from bolaprobe.verdict import Severity, Verdict, judge_read, judge_write, severity_for
+from bolaprobe.verdict import (
+    GONE,
+    Effect,
+    Judgement,
+    Severity,
+    Verdict,
+    judge_read,
+    judge_write,
+    severity_for,
+)
 
-VERBS = {"GET": "reads", "PUT": "replaces", "PATCH": "modifies", "DELETE": "deletes"}
-GONE = {404, 410}
+ATTEMPTS = {"GET": "read", "PUT": "replace", "PATCH": "modify", "DELETE": "delete"}
+RESULTS = {"GET": "reads", "PUT": "replaces", "PATCH": "modifies", "DELETE": "deletes"}
 
 
 @dataclass(frozen=True)
@@ -26,6 +36,7 @@ class Finding:
     steps: list[Step] = field(default_factory=list)
     resource: Resource | None = None
     evidence: Any = None  # The private or written value, highlighted in the report
+    effect: Effect | None = None
 
 
 @dataclass(frozen=True)
@@ -34,21 +45,34 @@ class PlannedTest:
     resource: Resource | None
     skip_reason: str | None
 
-    @property
-    def action(self) -> str:
-        if self.resource is None or self.operation.method not in VERBS:
+    def action(self, effect: Effect | None = None) -> str:
+        """Say what B did, or only what B tried when nothing else has been shown."""
+        method = self.operation.method
+        if self.resource is None or method not in ATTEMPTS:
             return "-"
-        return f"user B {VERBS[self.operation.method]} user A's {self.resource.name}"
+        target = f"user A's {self.resource.name}"
+        if effect is Effect.LEAKED:
+            return f"user B sees {target} in the answer to {method}"
+        if effect is Effect.DELETED:
+            return f"user B deletes {target}{'' if method == 'DELETE' else f' with {method}'}"
+        if effect:
+            return f"user B {RESULTS[method]} {target}"
+        return f"user B tries to {ATTEMPTS[method]} {target}"
 
 
 @dataclass(frozen=True)
 class OwnedObject:
-    """An object created by the tool. Writes are only ever sent to these."""
+    """An object created by the tool. Writes are only ever sent to these.
+
+    An ID in the answer to a create request is not enough to be one of them, because the API
+    may have returned an older object. The owner must have read this scan's marker in it.
+    """
 
     resource: Resource
     owner: User
     id: str | int
     marker: str
+    written: list[str] = field(default_factory=list)  # Markers that later writes may have left
 
     @property
     def path(self) -> str:
@@ -79,7 +103,7 @@ def plan(config: Config, operations: list[Operation]) -> list[PlannedTest]:
         method = operation.method
         if len(PATH_PARAMETER.findall(operation.path)) > 1:
             return "Paths with more than one ID are not supported."
-        if method not in VERBS:
+        if method not in ATTEMPTS:
             return "POST actions are not supported."
         if resource is None:
             return "This path is not in the configuration."
@@ -105,6 +129,8 @@ class Scanner:
         self.created: list[OwnedObject] = []
         self.leftovers: list[str] = []
         self._attacker_problems: dict[str, str | None] = {}
+        # Path of an object of B's, and how to tell that B can read it.
+        self._attacker_proof: dict[str, tuple[str, Callable[[Reply], bool]]] = {}
 
     def run(self) -> list[Finding]:
         findings = []
@@ -121,32 +147,45 @@ class Scanner:
     def _run_test(self, test: PlannedTest) -> Finding:
         method, path = test.operation.method, test.operation.path
         if test.skip_reason:
+            reason = test.skip_reason
             return Finding(
-                method, path, test.action, Verdict.SKIPPED, test.skip_reason, resource=test.resource
+                method, path, test.action(), Verdict.SKIPPED, reason, resource=test.resource
             )
         first_step, evidence = len(self.client.log), None
         try:
             if test.resource.existing:
-                verdict, reason, evidence = self._read_existing(test.resource)
+                judgement, evidence = self._read_existing(test.resource)
             else:
                 self._check_attacker(test.resource)
                 if method == "GET":
-                    verdict, reason, evidence = self._read_created(test.resource)
+                    judgement, evidence = self._read_created(test.resource)
                 else:
-                    verdict, reason, evidence = self._write(test.resource, method)
+                    judgement, evidence = self._write(test.resource, method)
+            verdict, reason, effect = judgement
+            if verdict is Verdict.OK and effect is not Effect.PUBLIC:
+                self._check_attacker_again(test.resource)
         except ProbeError as error:
-            verdict, reason = Verdict.INCONCLUSIVE, str(error)
+            verdict, reason, effect = Verdict.INCONCLUSIVE, str(error), None
         severity = None
         if verdict is Verdict.VULNERABLE:
-            severity = severity_for(method, test.resource.sensitivity)
-        steps = self.client.log[first_step:]
+            severity = severity_for(effect, test.resource.sensitivity)
         return Finding(
-            method, path, test.action, verdict, reason, severity, steps, test.resource, evidence
+            method,
+            path,
+            test.action(effect),
+            verdict,
+            reason,
+            severity,
+            self.client.log[first_step:],
+            test.resource,
+            evidence,
+            effect,
         )
 
     # Building blocks
 
-    def _create(self, resource: Resource, user: User) -> OwnedObject:
+    def _create(self, resource: Resource, user: User) -> tuple[OwnedObject, Reply]:
+        """Create an object and return it with its owner's first look at it."""
         marker, recipe = new_marker(), resource.create
         chosen_id = f"test-{secrets.token_hex(8)}"
         body = fill(fill(recipe.body, MARKER, marker), OBJECT_ID, chosen_id)
@@ -158,6 +197,10 @@ class Scanner:
             )
             raise
         if not reply.ok:
+            if reply.status >= 500:
+                self.leftovers.append(
+                    f"POST {recipe.path} failed with {reply.status}; it may have created an object"
+                )
             raise ProbeError(
                 f"Control failed: user {user.name} could not create the {resource.name} "
                 f"(HTTP {reply.status})."
@@ -171,8 +214,21 @@ class Scanner:
         if any(o.resource is resource and str(o.id) == str(object_id) for o in self.created):
             raise ProbeError("The create request returned an object that already existed.")
         created = OwnedObject(resource, user, object_id, marker)
+        try:
+            seen = self._read_own(created)
+        except ProbeError:
+            self.leftovers.append(
+                f"{created.path} (user {user.name}): not confirmed as created by this scan, "
+                "so it was not touched"
+            )
+            raise
         self.created.append(created)
-        return created
+        if matches(str(object_id), marker):
+            raise ProbeError(
+                f"The API builds the ID from the field with {MARKER}, so B would know it. "
+                "Put the marker in another field."
+            )
+        return created, seen
 
     def _read_own(self, target: OwnedObject) -> Reply:
         reply = self.client.send(target.owner, "GET", target.path)
@@ -190,20 +246,38 @@ class Scanner:
         if resource.path not in self._attacker_problems:
             self._attacker_problems[resource.path] = None
             try:
-                self._read_own(self._create(resource, self.b))
+                own, _ = self._create(resource, self.b)
+                self._attacker_proof[resource.path] = (
+                    own.path,
+                    lambda reply: contains_value(reply, own.marker),
+                )
             except ProbeError as error:
                 self._attacker_problems[resource.path] = str(error)
         if problem := self._attacker_problems[resource.path]:
             raise ProbeError(problem)
 
+    def _check_attacker_again(self, resource: Resource) -> None:
+        """Prove that B was blocked for not being the owner, and not for a session that expired."""
+        if resource.path not in self._attacker_proof:
+            raise ProbeError(
+                "B was blocked, but there is no object of B's to prove that the account works. "
+                "Add attacker_id to the configuration."
+            )
+        path, readable = self._attacker_proof[resource.path]
+        reply = self.client.send(self.b, "GET", path)
+        if not readable(reply):
+            raise ProbeError(
+                f"B was blocked, but could no longer read their own {resource.name} either "
+                f"(HTTP {reply.status}). The session may have expired."
+            )
+
     # Tests
 
-    def _read_created(self, resource: Resource) -> tuple[Verdict, str, Any]:
-        target = self._create(resource, self.a)
-        owner = self._read_own(target)
+    def _read_created(self, resource: Resource) -> tuple[Judgement, Any]:
+        target, owner = self._create(resource, self.a)
         return self._attack_read(resource, target.path, target.id, target.marker, owner)
 
-    def _read_existing(self, resource: Resource) -> tuple[Verdict, str, Any]:
+    def _read_existing(self, resource: Resource) -> tuple[Judgement, Any]:
         existing = resource.existing
         path = object_path(resource, existing.id)
         owner = self.client.send(self.a, "GET", path)
@@ -213,9 +287,19 @@ class Scanner:
                 f"Control failed: user A cannot read '{existing.private_field}' "
                 f"(HTTP {owner.status})."
             )
+        if matches(str(existing.id), str(value)):
+            raise ProbeError(
+                f"'{existing.private_field}' is part of the object's ID, which B already knows. "
+                "Choose another private_field."
+            )
         if existing.attacker_id is not None:
-            own = self.client.send(self.b, "GET", object_path(resource, existing.attacker_id))
-            if not own.ok or get_field(own.body, existing.private_field) is None:
+
+            def readable(reply: Reply) -> bool:
+                return reply.ok and get_field(reply.body, existing.private_field) is not None
+
+            own_path = object_path(resource, existing.attacker_id)
+            own = self.client.send(self.b, "GET", own_path)
+            if not readable(own):
                 raise ProbeError(
                     f"Control failed: user B cannot read their own {resource.name} "
                     f"(HTTP {own.status})."
@@ -225,23 +309,24 @@ class Scanner:
                     f"'{existing.private_field}' has the same value for A and B, "
                     "so it cannot identify A's data."
                 )
+            self._attacker_proof[resource.path] = (own_path, readable)
         return self._attack_read(resource, path, existing.id, value, owner)
 
     def _attack_read(
         self, resource: Resource, path: str, object_id: Any, private_value: Any, owner: Reply
-    ) -> tuple[Verdict, str, Any]:
+    ) -> tuple[Judgement, Any]:
         attacker = self.client.send(self.b, "GET", path, phase="attack")
         after = self.client.send(self.a, "GET", path, phase="check")
         anonymous = None
         if contains_value(attacker, private_value) and not resource.public:
             anonymous = self.client.send(None, "GET", path, phase="check")
-        verdict, reason = judge_read(
+        judgement = judge_read(
             private_value, object_id, owner, attacker, after, anonymous, resource.public
         )
-        return verdict, reason, private_value
+        return judgement, private_value
 
-    def _write(self, resource: Resource, method: str) -> tuple[Verdict, str, Any]:
-        def attempt(user: User, target: OwnedObject) -> tuple[Reply | None, str | None, Reply]:
+    def _write(self, resource: Resource, method: str) -> tuple[Judgement, Any]:
+        def attempt(user: User, target: OwnedObject) -> tuple[Reply | None, str | None, Any, Reply]:
             """Write as ``user``, then read the object as its owner.
 
             The object is read even if the write got no answer, because the API may have
@@ -251,6 +336,7 @@ class Scanner:
             attack = user is self.b
             if method != "DELETE":
                 marker = new_marker()
+                target.written.append(marker)
                 body = fill(resource.update[method], MARKER, marker)
                 body = fill(body, OBJECT_ID, str(target.id))
             try:
@@ -262,10 +348,11 @@ class Scanner:
             after = self.client.send(self.a, "GET", target.path, phase=phase)
             if after.status in GONE:
                 self.created.remove(target)  # Nothing to clean up, and its ID may be reused.
-            return reply, marker, after
+            return reply, marker, body, after
 
         # If A cannot do this either, B being rejected would prove nothing.
-        reply, marker, after = attempt(self.a, self._create(resource, self.a))
+        spare, _ = self._create(resource, self.a)
+        reply, marker, _, after = attempt(self.a, spare)
         worked = contains_value(after, marker) if marker else after.status in GONE
         if not worked:
             raise ProbeError(
@@ -273,23 +360,46 @@ class Scanner:
                 f"({f'HTTP {reply.status}' if reply else 'no answer'})."
             )
 
-        target = self._create(resource, self.a)
-        before, before_again = self._read_own(target), self._read_own(target)
-        reply, marker, after = attempt(self.b, target)
-        verdict, reason = judge_write(target.marker, marker, before, before_again, reply, after)
+        target, before = self._create(resource, self.a)
+        before_again = self._read_own(target)
+        reply, marker, body, after = attempt(self.b, target)
+        judgement = judge_write(
+            target.marker, marker, target.id, before, before_again, reply, after, body
+        )
         landed = marker and contains_value(after, marker)
-        return verdict, reason, marker if landed else target.marker
+        return judgement, marker if landed else target.marker
 
     def _clean_up(self) -> None:
         for item in self.created:
-            description = f"{item.path} (user {item.owner.name})"
-            if Operation("DELETE", item.resource.path) not in self.operations:
-                self.leftovers.append(description)
-                continue
             try:
-                reply = self.client.send(item.owner, "DELETE", item.path, phase="cleanup")
+                problem = self._delete(item)
             except ProbeError:
-                self.leftovers.append(description)
-                continue
-            if not reply.ok and reply.status not in GONE:
-                self.leftovers.append(description)
+                problem = "no answer, so it may still be there"
+            if problem:
+                self.leftovers.append(f"{item.path} (user {item.owner.name}): {problem}")
+
+    def _delete(self, item: OwnedObject) -> str | None:
+        """Delete one object and return the problem, if any.
+
+        The owner looks before and after: the ID may belong to something else by now, and
+        an API can answer 200 without having deleted anything.
+        """
+        if Operation("DELETE", item.resource.path) not in self.operations:
+            return "the API has no DELETE for it"
+
+        def look() -> Reply:
+            return self.client.send(item.owner, "GET", item.path, phase="cleanup")
+
+        found = look()
+        if found.status in GONE:
+            return None
+        if not any(contains_value(found, marker) for marker in (item.marker, *item.written)):
+            return f"not deleted, because it no longer has this scan's data (HTTP {found.status})"
+        try:
+            self.client.send(item.owner, "DELETE", item.path, phase="cleanup")
+        except ProbeError:
+            pass  # It may have worked anyway.
+        left = look()
+        if left.status in GONE:
+            return None
+        return f"could not confirm that it was deleted (HTTP {left.status})"

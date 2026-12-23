@@ -3,15 +3,18 @@
 import json
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader
 from markupsafe import Markup, escape
 
 from bolaprobe import __version__
+from bolaprobe.client import Step
 from bolaprobe.scanner import Finding, PlannedTest
-from bolaprobe.verdict import Verdict
+from bolaprobe.verdict import Effect, Verdict
 
 MAX_BODY = 600
 COLUMNS = {"GET": "read", "PUT": "replace", "PATCH": "change", "DELETE": "delete"}
@@ -22,6 +25,7 @@ ANSWERS = {
     Verdict.INCONCLUSIVE: "unknown",
     Verdict.SKIPPED: "not tested",
 }
+EFFECT_ANSWERS = {Effect.PUBLIC: "public", Effect.LEAKED: "leaks data"}
 COLORS = {
     Verdict.VULNERABLE: "31;1",
     Verdict.REVIEW: "33",
@@ -58,12 +62,15 @@ def render_text(findings: Sequence[Finding], leftovers: Sequence[str], color: bo
             for line, f in zip(lines, findings, strict=True)
         ]
     lines += ["", ", ".join(f"{count} {verdict}" for verdict, count in summary(findings))]
+    if leaks := [f for f in findings if f.effect is Effect.LEAKED]:
+        lines += ["", "Private data in the answer to a write:"]
+        lines += [printable(f"  {f.method} {f.path}: {f.reason}") for f in leaks]
     unclear = [f for f in findings if f.verdict not in (Verdict.VULNERABLE, Verdict.OK)]
     if unclear:
         lines += ["", "Not confirmed either way:"]
         lines += [printable(f"  {f.method} {f.path}: {f.reason}") for f in unclear]
     if leftovers:
-        lines += ["", "Test data that could not be deleted:"]
+        lines += ["", "Test data that may be left:"]
         lines += [printable(f"  {item}") for item in leftovers]
     return "\n".join(lines)
 
@@ -88,13 +95,55 @@ def render_plan(tests: Sequence[PlannedTest]) -> str:
             lines.append(f"  B sends {method} to the second one, then A reads it again")
     lines += ["", "B also creates or reads one object of its own per resource, as a control."]
     lines += ["Objects created by the scan are deleted at the end."]
+    created = {t.operation.path for t in tests if not t.skip_reason and t.resource.create}
+    deletable = {t.operation.path for t in tests if t.operation.method == "DELETE"}
+    if stuck := sorted(created - deletable):
+        lines += [
+            f"Except these, which will stay because the API has no DELETE: {', '.join(stuck)}"
+        ]
     return "\n".join(printable(line) for line in lines)
 
 
 def redact(text: str, secrets: Sequence[str]) -> str:
+    """Remove the tokens, also as they are written inside a URL or a JSON text."""
+    forms = set()
     for secret in secrets:
-        text = text.replace(secret, "[REDACTED]")
+        in_json = json.dumps(secret)[1:-1]
+        forms |= {secret, in_json, in_json.replace("/", "\\/"), quote(secret), quote(secret, "")}
+    for form in sorted(forms, key=len, reverse=True):  # One token may contain the other.
+        text = text.replace(form, "[REDACTED]")
     return text
+
+
+def redact_all(
+    findings: Sequence[Finding], leftovers: Sequence[str], secrets: Sequence[str]
+) -> tuple[list[Finding], list[str]]:
+    """Copy the results without tokens. Every output is made from this copy."""
+
+    def clean(text: str) -> str:
+        return redact(text, secrets)
+
+    def clean_step(step: Step) -> Step:
+        headers = tuple((clean(name), clean(value)) for name, value in step.headers)
+        return replace(
+            step,
+            path=clean(step.path),
+            body=clean(step.body),
+            sent=clean(step.sent),
+            headers=headers,
+        )
+
+    def clean_finding(finding: Finding) -> Finding:
+        evidence = finding.evidence
+        return replace(
+            finding,
+            action=clean(finding.action),
+            reason=clean(finding.reason),
+            steps=[clean_step(step) for step in finding.steps],
+            evidence=clean(evidence) if isinstance(evidence, str) else evidence,
+        )
+
+    return [clean_finding(finding) for finding in findings], [clean(item) for item in leftovers]
 
 
 def excerpt(text: str, evidence: Any) -> Markup:
@@ -119,18 +168,15 @@ def access_table(findings: Sequence[Finding]) -> list[dict[str, Any]]:
             row = rows.setdefault(
                 finding.path, {"name": finding.resource.name, "path": finding.path, "cells": {}}
             )
-            public = finding.verdict is Verdict.OK and finding.resource.public
             row["cells"][finding.method] = {
                 "number": number,
-                "answer": "public" if public else ANSWERS[finding.verdict],
+                "answer": EFFECT_ANSWERS.get(finding.effect, ANSWERS[finding.verdict]),
                 "verdict": finding.verdict,
             }
     return list(rows.values())
 
 
-def render_html(
-    findings: Sequence[Finding], leftovers: Sequence[str], target: str, secrets: Sequence[str]
-) -> str:
+def render_html(findings: Sequence[Finding], leftovers: Sequence[str], target: str) -> str:
     def view(number: int, finding: Finding) -> dict[str, Any]:
         steps = []
         for step in finding.steps:
@@ -139,12 +185,12 @@ def render_html(
                 for name, value in step.headers
                 if finding.evidence is not None and str(finding.evidence) in value
             ]
-            text = redact("\n".join([*headers, step.body]), secrets)
+            text = "\n".join([*headers, step.body])
             steps.append(
                 {
                     "actor": step.actor,
-                    "request": redact(f"{step.method} {step.path}", secrets),
-                    "sent": excerpt(redact(step.sent, secrets), finding.evidence),
+                    "request": f"{step.method} {step.path}",
+                    "sent": excerpt(step.sent, finding.evidence),
                     "status": step.status or "no answer",
                     "received": excerpt(text, finding.evidence),
                     "phase": step.phase,
@@ -186,6 +232,7 @@ def render_json(findings: Sequence[Finding], leftovers: Sequence[str], target: s
                 "path": f.path,
                 "action": f.action,
                 "verdict": f.verdict,
+                "effect": f.effect,
                 "severity": f.severity,
                 "reason": f.reason,
                 "requests": [

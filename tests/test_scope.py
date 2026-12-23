@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from bolaprobe.client import ScopedClient, ScopeError
+from bolaprobe.client import ScopedClient, ScopeError, User
 
 LOCAL = "http://127.0.0.1:8000"
 
@@ -74,3 +74,18 @@ def test_proxy_environment_is_ignored(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://evil.example.test:3128")
     client = ScopedClient(LOCAL, ["127.0.0.1:8000"])
     assert client.trust_env is False
+
+
+def test_cookies_never_travel_between_users():
+    """A cookie given to A would log in B, and even the request without a login, as A."""
+    seen = []
+
+    def handler(request):
+        seen.append((request.headers.get("authorization"), request.headers.get("cookie")))
+        return httpx.Response(200, json={}, headers={"set-cookie": "session=x; Path=/"})
+
+    client = make(handler=handler)
+    client.fetch(f"{LOCAL}/openapi.json")
+    for user in (User("A", "ta"), User("B", "tb"), None):
+        client.send(user, "GET", "/x")
+    assert seen == [(None, None), ("Bearer ta", None), ("Bearer tb", None), (None, None)]

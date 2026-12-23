@@ -125,3 +125,21 @@ def test_id_can_be_chosen_by_the_client(tmp_path):
     data["resources"][0]["create"]["id_field"] = "id"
     with pytest.raises(ConfigError, match="not both"):
         load(tmp_path, data)
+
+
+def test_an_unfinished_field_name_is_refused_too(tmp_path):
+    data = broken(["resources", 0, "create", "body"], {"CHANGE_ME": "{{marker}}"})
+    with pytest.raises(ConfigError, match=r"resources\[0\]\.create\.body\.CHANGE_ME"):
+        load(tmp_path, data)
+
+
+@pytest.mark.parametrize("value", [["low"], {"low": 1}, 1])
+def test_sensitivity_of_the_wrong_type_is_explained(tmp_path, value):
+    with pytest.raises(ConfigError, match="sensitivity"):
+        load(tmp_path, broken(["resources", 0, "sensitivity"], value))
+
+
+def test_a_file_that_contains_itself_is_explained(tmp_path):
+    text = yaml.safe_dump(VALID).replace("      note: '{{marker}}'", "      note: &x [*x]", 1)
+    with pytest.raises(ConfigError, match="nested"):
+        load(tmp_path, text)

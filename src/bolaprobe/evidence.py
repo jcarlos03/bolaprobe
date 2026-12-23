@@ -28,27 +28,30 @@ def same(left: Any, right: Any) -> bool:
     return left == right and isinstance(left, bool) == isinstance(right, bool)
 
 
+def matches(value: Any, wanted: Any) -> bool:
+    """Whether a value is the wanted one, or a text that contains it."""
+    if isinstance(wanted, str) and isinstance(value, str) and len(wanted) >= MIN_SUBSTRING:
+        return wanted in value
+    return same(value, wanted)
+
+
 def contains_value(reply: Reply, wanted: Any) -> bool:
     """Look for a value in the body and in the headers."""
-    for value in [*flatten(reply.body).values(), *(value for _, value in reply.headers)]:
-        if same(value, wanted):
-            return True
-        if isinstance(wanted, str) and isinstance(value, str):
-            if len(wanted) >= MIN_SUBSTRING and wanted in value:
-                return True
-    return False
+    values = [*flatten(reply.body).values(), *(value for _, value in reply.headers)]
+    return any(matches(value, wanted) for value in values)
 
 
-def shared_fields(owner: Reply, attacker: Reply, object_id: Any) -> list[str]:
+def shared_fields(owner: Reply, attacker: Reply, object_id: Any, sent: Any = None) -> list[str]:
     """Names of fields holding the same informative value in both responses.
 
     Fields are matched by name and not by position, so an object wrapped in
-    {"data": ...} is still recognized.
+    {"data": ...} is still recognized. Values that B sent are ignored: an API that
+    repeats them is not giving anything away.
     """
 
-    def informative(reply: Reply) -> list[tuple[str, Any]]:
+    def informative(body: Any) -> list[tuple[str, Any]]:
         pairs = []
-        for path, value in flatten(reply.body).items():
+        for path, value in flatten(body).items():
             names = [part for part in path if isinstance(part, str)]
             if not names or value in (None, "", [], {}) or isinstance(value, bool):
                 continue
@@ -56,8 +59,14 @@ def shared_fields(owner: Reply, attacker: Reply, object_id: Any) -> list[str]:
                 pairs.append((names[-1], value))
         return pairs
 
-    theirs = informative(attacker)
-    return sorted({name for name, value in informative(owner) if (name, value) in theirs})
+    theirs, known = informative(attacker.body), informative(sent)
+    return sorted(
+        {
+            name
+            for name, value in informative(owner.body)
+            if (name, value) in theirs and (name, value) not in known
+        }
+    )
 
 
 def changed(first: Reply, second: Reply, after: Reply) -> bool:

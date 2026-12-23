@@ -1,4 +1,5 @@
 import json
+from urllib.parse import quote
 
 import pytest
 import yaml
@@ -6,10 +7,20 @@ from conftest import DEMO, TOKENS
 
 from bolaprobe import cli
 from bolaprobe.client import Step
-from bolaprobe.config import Resource
-from bolaprobe.report import excerpt, render_html, render_json, render_text
-from bolaprobe.scanner import Finding
-from bolaprobe.verdict import Severity, Verdict
+from bolaprobe.config import Create, Resource
+from bolaprobe.openapi import Operation
+from bolaprobe.report import (
+    access_table,
+    excerpt,
+    redact,
+    redact_all,
+    render_html,
+    render_json,
+    render_plan,
+    render_text,
+)
+from bolaprobe.scanner import Finding, PlannedTest
+from bolaprobe.verdict import Effect, Severity, Verdict
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +109,8 @@ def hostile_finding(evidence=HOSTILE):
 
 
 def test_html_report_escapes_api_content_and_hides_tokens():
-    html = render_html([hostile_finding()], [HOSTILE], "http://127.0.0.1:1", ["secret-token"])
+    findings, leftovers = redact_all([hostile_finding()], [HOSTILE], ["secret-token"])
+    html = render_html(findings, leftovers, "http://127.0.0.1:1")
     assert "<script" not in html
     assert "secret-token" not in html
     assert "x" * 1000 not in html
@@ -162,3 +174,78 @@ def test_init_drafts_a_config_that_works_once_completed(serve, tmp_path, monkeyp
     file.write_text(yaml.safe_dump(draft), encoding="utf-8")
     assert cli.main([str(file)]) == 1
     assert "4 VULNERABLE, 5 OK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("token", ["plain-token-123", 'odd/token+"&<=='])
+def test_tokens_are_removed_from_every_output(token):
+    """An API can send a token back in an ID, an error or a body, each with its own escaping."""
+    path = f"/x/{quote(token, safe='')}"
+    body = json.dumps({"id": token})
+    body += body.replace("/", "\\/")  # Some languages escape it, and JSON allows it
+    step = Step("A", "GET", path, 200, body, "check", body, (("x-id", token),))
+    finding = Finding("GET", "/x/{id}", token, Verdict.REVIEW, token, steps=[step], evidence=token)
+    findings, leftovers = redact_all([finding], [f"{path} (user A)"], [token])
+    outputs = [
+        render_html(findings, leftovers, "t"),
+        render_json(findings, leftovers, "t"),
+        render_text(findings, leftovers, color=False),
+        redact(f"Error: {path}", [token]),
+    ]
+    core = "token"  # What is left of the odd one after any escaping
+    for output in outputs:
+        assert "[REDACTED]" in output
+        assert core not in output.replace("[REDACTED]", "")
+
+
+def test_a_token_that_contains_the_other_one_is_removed_whole():
+    assert redact("abc-123", ["abc", "abc-123"]) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("option", ["--html", "--json"])
+@pytest.mark.parametrize("name", ["bolaprobe.yml", "openapi.json", "sub/../bolaprobe.yml"])
+def test_outputs_never_replace_the_inputs(option, name, demo_config, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("httpx.Client.request", lambda *a, **k: pytest.fail("a request was sent"))
+    file = demo_config("127.0.0.1:9")
+    (tmp_path / "sub").mkdir()
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert cli.main([str(file), option, str(tmp_path / name)]) == 2
+    assert "would replace" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+@pytest.mark.parametrize("names", [("r.out", "r.out"), ("none/r.html", "r.json"), (".", "r.json")])
+def test_unusable_outputs_are_refused_before_scanning(names, demo_config, tmp_path, monkeypatch):
+    monkeypatch.setattr("httpx.Client.request", lambda *a, **k: pytest.fail("a request was sent"))
+    html, results = (str(tmp_path / name) for name in names)
+    file = str(demo_config("127.0.0.1:9"))
+    assert cli.main([file, "--html", html, "--json", results]) == 2
+
+
+def test_every_output_agrees_on_a_leak_without_a_deletion():
+    resource = Resource("/x/{id}", "order", public=True)
+    leak = Finding(
+        "DELETE",
+        "/x/{id}",
+        "user B sees user A's order in the answer to DELETE",
+        Verdict.VULNERABLE,
+        "The answer gave B private data that belongs to A. A's object did not change.",
+        Severity.HIGH,
+        resource=resource,
+        effect=Effect.LEAKED,
+    )
+    blocked = Finding("PUT", "/x/{id}", "-", Verdict.OK, "", resource=resource)
+    (row,) = access_table([leak, blocked])
+    assert row["cells"]["DELETE"]["answer"] == "leaks data"
+    assert row["cells"]["PUT"]["answer"] == "no"  # Public means readable, not writable.
+    text = render_text([leak], [], color=False)
+    assert "did not change" in text
+    assert "did not change" in render_html([leak], [], "t").replace("&#39;", "'")
+    result = json.loads(render_json([leak], [], "t"))["findings"][0]
+    assert result["effect"] == "leaked"
+
+
+def test_the_plan_warns_about_objects_that_will_stay():
+    resource = Resource("/x/{id}", "order", create=Create("/x", {"v": "{{marker}}"}))
+    read, delete = (PlannedTest(Operation(m, "/x/{id}"), resource, None) for m in ("GET", "DELETE"))
+    assert "will stay" in render_plan([read])
+    assert "will stay" not in render_plan([read, delete])

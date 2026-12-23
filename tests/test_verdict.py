@@ -4,7 +4,7 @@ import pytest
 
 from bolaprobe.client import Reply
 from bolaprobe.evidence import changed, contains_value, shared_fields
-from bolaprobe.verdict import Severity, Verdict, judge_read, judge_write, severity_for
+from bolaprobe.verdict import Effect, Severity, Verdict, judge_read, judge_write, severity_for
 
 MARKER = "bp-0123456789abcdef"
 ATTACK = "bp-fedcba9876543210"
@@ -19,8 +19,7 @@ OWNER = reply(200, ORDER)
 
 
 def read(attacker, after=OWNER, anonymous=None, public=False):
-    verdict, _ = judge_read(MARKER, 7, OWNER, attacker, after, anonymous, public)
-    return verdict
+    return judge_read(MARKER, 7, OWNER, attacker, after, anonymous, public)[0]
 
 
 @pytest.mark.parametrize("status", [200, 206, 403, 500])
@@ -61,9 +60,12 @@ def test_anonymous_access_needs_review_unless_declared_public():
     assert read(OWNER, public=True) is Verdict.OK
 
 
-def write(attacker, after, marker=ATTACK):
-    verdict, _ = judge_write(MARKER, marker, OWNER, OWNER, attacker, after)
-    return verdict
+def judged(attacker, after, marker=ATTACK, sent=None):
+    return judge_write(MARKER, marker, 7, OWNER, OWNER, attacker, after, sent)
+
+
+def write(*args, **kwargs):
+    return judged(*args, **kwargs)[0]
 
 
 @pytest.mark.parametrize("status", [200, 204, 403, 500])
@@ -71,9 +73,36 @@ def test_write_that_landed_is_vulnerable_even_if_the_api_said_no(status):
     assert write(reply(status, {}), reply(200, ORDER | {"note": ATTACK})) is Verdict.VULNERABLE
 
 
-@pytest.mark.parametrize("status", [403, 404, 410])
-def test_owner_losing_the_object_is_vulnerable(status):
-    assert write(reply(204, ""), reply(status, {}), marker=None) is Verdict.VULNERABLE
+@pytest.mark.parametrize("status", [404, 410])
+def test_an_object_that_is_gone_is_vulnerable(status):
+    verdict, _, effect = judged(reply(204, ""), reply(status, {}), marker=None)
+    assert (verdict, effect) == (Verdict.VULNERABLE, Effect.DELETED)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_the_owner_losing_access_does_not_say_why(status):
+    verdict, _, effect = judged(reply(204, ""), reply(status, {}), marker=None)
+    assert verdict in (Verdict.REVIEW, Verdict.INCONCLUSIVE)
+    assert effect is None
+
+
+@pytest.mark.parametrize("after", [OWNER, reply(403, {}), reply(503, "")])
+def test_a_leak_in_the_answer_is_reported_whatever_happens_next(after):
+    verdict, reason, effect = judged(reply(403, ORDER), after, marker=None)
+    assert (verdict, effect) == (Verdict.VULNERABLE, Effect.LEAKED)
+    assert ("did not change" in reason) is (after is OWNER)
+
+
+@pytest.mark.parametrize("status", [200, 403, 500])
+def test_a_rejection_with_some_of_the_owners_fields_needs_review(status):
+    partial = reply(status, {"error": "forbidden", "item": "Laptop"})
+    assert read(partial) is Verdict.REVIEW
+    assert write(partial, OWNER) is Verdict.REVIEW
+
+
+def test_values_that_b_sent_are_not_a_leak():
+    echo = reply(403, {"error": "forbidden", "item": "Laptop"})
+    assert write(echo, OWNER, sent={"item": "Laptop", "note": ATTACK}) is Verdict.OK
 
 
 @pytest.mark.parametrize("status", [200, 204, 403, 404])
@@ -118,16 +147,16 @@ def test_shared_fields_ignore_the_id_and_uninformative_values():
 
 
 @pytest.mark.parametrize(
-    ("method", "sensitivity", "expected"),
+    ("effect", "sensitivity", "expected"),
     [
-        ("GET", "normal", Severity.HIGH),
-        ("PUT", "normal", Severity.HIGH),
-        ("PATCH", "low", Severity.MEDIUM),
-        ("GET", "high", Severity.CRITICAL),
-        ("DELETE", "normal", Severity.CRITICAL),
-        ("DELETE", "high", Severity.CRITICAL),
-        ("DELETE", "low", Severity.HIGH),
+        (Effect.READ, "normal", Severity.HIGH),
+        (Effect.LEAKED, "normal", Severity.HIGH),
+        (Effect.CHANGED, "low", Severity.MEDIUM),
+        (Effect.READ, "high", Severity.CRITICAL),
+        (Effect.DELETED, "normal", Severity.CRITICAL),
+        (Effect.DELETED, "high", Severity.CRITICAL),
+        (Effect.DELETED, "low", Severity.HIGH),
     ],
 )
-def test_severity(method, sensitivity, expected):
-    assert severity_for(method, sensitivity) is expected
+def test_severity(effect, sensitivity, expected):
+    assert severity_for(effect, sensitivity) is expected

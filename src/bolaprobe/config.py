@@ -83,7 +83,11 @@ def fill(value: Any, placeholder: str, text: str) -> Any:
 def _unfinished(value: Any, where: str) -> list[str]:
     """Places where a generated file still needs a person to fill something in."""
     if isinstance(value, dict):
-        return [p for k, v in value.items() for p in _unfinished(v, f"{where}.{k}".lstrip("."))]
+        children = {f"{where}.{key}".lstrip("."): child for key, child in value.items()}
+        names = [path for path, key in zip(children, value, strict=True) if UNFINISHED in str(key)]
+        return names + [
+            p for path, v in children.items() if path not in names for p in _unfinished(v, path)
+        ]
     if isinstance(value, list):
         return [p for i, v in enumerate(value) for p in _unfinished(v, f"{where}[{i}]")]
     return [where] if isinstance(value, str) and UNFINISHED in value else []
@@ -130,7 +134,7 @@ def _resource(raw: Any, where: str) -> Resource:
     if ("create" in data) == ("existing" in data):
         raise ConfigError(f"{where} needs either create or existing")
     sensitivity = data.get("sensitivity", "normal")
-    if sensitivity not in SENSITIVITY:
+    if not isinstance(sensitivity, str) or sensitivity not in SENSITIVITY:
         raise ConfigError(f"{where}.sensitivity must be one of: {', '.join(SENSITIVITY)}")
     public = data.get("public", False)
     if not isinstance(public, bool):
@@ -177,6 +181,13 @@ def _resource(raw: Any, where: str) -> Resource:
 
 
 def load_config(file: Path, env: Mapping[str, str]) -> Config:
+    try:
+        return _load(file, env)
+    except RecursionError as error:  # YAML can even describe a list that contains itself.
+        raise ConfigError(f"{file} is nested too deeply") from error
+
+
+def _load(file: Path, env: Mapping[str, str]) -> Config:
     try:
         raw = yaml.load(file.read_text(encoding="utf-8"), ConfigLoader)  # noqa: S506
     except (OSError, UnicodeDecodeError) as error:

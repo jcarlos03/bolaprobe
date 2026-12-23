@@ -30,6 +30,8 @@ def load_spec(text: str) -> dict[str, Any]:
             spec = yaml.safe_load(text)
     except yaml.YAMLError as error:
         raise SpecError("The OpenAPI file is not valid JSON or YAML") from error
+    except RecursionError as error:
+        raise SpecError("The OpenAPI file is nested too deeply") from error
     if not isinstance(spec, dict) or not str(spec.get("openapi", "")).startswith("3."):
         raise SpecError("Only OpenAPI 3.x documents are supported")
     if not isinstance(spec.get("paths"), dict):

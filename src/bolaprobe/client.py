@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -140,6 +141,9 @@ class ScopedClient:
             follow_redirects=False,
             timeout=10,
             headers={"User-Agent": f"bolaprobe/{__version__}"},
+            # A jar that accepts nothing. Otherwise a session cookie given to A would also
+            # travel with the requests of B, and with those that must have no login.
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
         )
 
     def __enter__(self) -> "ScopedClient":

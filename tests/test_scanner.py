@@ -9,7 +9,7 @@ from bolaprobe.client import ScopedClient, User
 from bolaprobe.config import Config, ConfigError, Create, Existing, Resource, load_config
 from bolaprobe.openapi import Operation, parse_operations
 from bolaprobe.scanner import Scanner
-from bolaprobe.verdict import Severity, Verdict
+from bolaprobe.verdict import Effect, Severity, Verdict
 from demo.api import create_app
 
 ORDER = "/orders/{order_id}"
@@ -304,3 +304,136 @@ def test_the_client_can_choose_the_id(checks_owner):
     resource = Resource(ITEM, "book", create=recipe)
     verdicts, _ = FakeApi(library).scan(resource, ALL[:1])
     assert verdicts["GET"] is (Verdict.OK if checks_owner else Verdict.VULNERABLE)
+
+
+@pytest.mark.parametrize("who", ["A", "B"])
+def test_an_object_that_already_existed_is_never_touched(who):
+    """The API answers a create request with the ID of an older object."""
+    old = {"id": 88, "owner": who, "v": "written long before the scan"}
+
+    def reuse(api, request, user):
+        if request.method == "POST" and user == who:
+            return httpx.Response(200, json={"id": 88})
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(reuse)
+    api.items["88"] = dict(old)
+    verdicts, _ = api.scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert api.items["88"] == old
+    assert {method for method, path in api.requests if path == "/items/88"} == {"GET"}
+    assert any("/items/88" in item for item in api.scanner.leftovers)
+
+
+def test_cleanup_leaves_an_object_that_is_no_longer_ours():
+    """After the test, the ID belongs to something that this scan did not write."""
+
+    def replaced(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if user == "B" and request.method == "GET" and item and item["owner"] == "A":
+            item["v"] = "somebody else's text"
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(replaced)
+    api.scan(operations=[ALL[0], ALL[2]])
+    assert [item["v"] for item in api.items.values()] == ["somebody else's text"]
+    assert len(api.scanner.leftovers) == 1
+
+
+@pytest.mark.parametrize("answer", [httpx.Response(200, json={"error": "denied"}), None])
+def test_cleanup_does_not_trust_the_answer(answer):
+    """Only what the owner reads afterwards proves that the object is gone."""
+
+    def pretend(api, request, user):
+        if request.method == "DELETE":
+            if answer is None:
+                raise httpx.ReadTimeout("lost")
+            return answer
+
+    api = FakeApi(pretend)
+    api.scan()
+    assert api.items
+    assert len(api.scanner.leftovers) == len(api.items)
+
+
+def test_a_leak_in_the_answer_to_a_delete_is_not_called_a_deletion():
+    def leak(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if request.method == "DELETE" and user == "B" and item and item["owner"] == "A":
+            return httpx.Response(403, json=item)
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(leak).scan()
+    finding = findings[-1]
+    assert (finding.verdict, finding.effect) == (Verdict.VULNERABLE, Effect.LEAKED)
+    assert finding.severity is Severity.HIGH
+    assert "deletes" not in finding.action
+    assert "did not change" in finding.reason
+
+
+def test_the_owner_losing_access_is_not_called_a_deletion():
+    blocked = set()
+
+    def lock(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            blocked.add(key)
+        if request.method == "GET" and key in blocked:
+            return httpx.Response(403, json={})
+        return missing_is_404(api, request, user)
+
+    _, findings = FakeApi(lock).scan()
+    assert findings[-1].verdict is Verdict.REVIEW
+    assert findings[-1].severity is None
+    assert "tries to delete" in findings[-1].action
+
+
+def test_a_session_that_expires_during_the_scan_is_not_reported_as_secure():
+    expired = set()
+
+    def expire(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if user == "B" and item and item["owner"] == "A":
+            expired.add(user)
+        if user in expired:
+            return httpx.Response(403, json={"detail": "session expired"})
+        return missing_is_404(api, request, user)
+
+    verdicts, findings = FakeApi(expire).scan()
+    assert set(verdicts.values()) == {Verdict.INCONCLUSIVE}
+    assert "no longer" in findings[0].reason
+
+
+def test_blocking_b_proves_nothing_without_an_object_of_their_own():
+    resource = Resource(ITEM, "item", existing=Existing(1, "v"), public=True)
+    api = FakeApi()
+    api.items = {"1": {"id": 1, "owner": "A", "v": "text"}}
+    assert api.scan(resource, ALL[:1])[0]["GET"] is Verdict.INCONCLUSIVE
+
+
+def test_a_private_field_that_b_already_knows_is_refused():
+    resource = Resource(ITEM, "item", existing=Existing("ana", "name", attacker_id="bob"))
+
+    def names(api, request, user):
+        name = request.url.path.rsplit("/", 1)[-1]
+        if (user, name) in (("A", "ana"), ("B", "bob")):
+            return httpx.Response(200, json={"name": name})
+        return httpx.Response(404, json={"detail": f"{name} not found"})
+
+    verdicts, findings = FakeApi(names).scan(resource, ALL[:1])
+    assert verdicts["GET"] is Verdict.INCONCLUSIVE
+    assert "already knows" in findings[0].reason
+
+
+def test_an_id_made_from_the_marker_is_refused():
+    def slug(api, request, user):
+        if request.method == "POST":
+            text = json.loads(request.content)["v"]
+            api.items[text] = {"id": text, "owner": user, "v": text}
+            return httpx.Response(201, json=api.items[text])
+        if user == "B" and api.items.get(request.url.path.rsplit("/", 1)[-1], {})["owner"] == "A":
+            return httpx.Response(404, json={"detail": f"{request.url.path} not found"})
+
+    verdicts, findings = FakeApi(slug).scan(operations=ALL[:1])
+    assert verdicts["GET"] is Verdict.INCONCLUSIVE
+    assert "marker" in findings[0].reason
