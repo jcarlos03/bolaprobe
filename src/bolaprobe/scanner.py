@@ -219,12 +219,6 @@ class Scanner:
         if any(o.resource is resource and str(o.id) == str(object_id) for o in self.created):
             raise ProbeError("The create request returned an object that already existed.")
         created = OwnedObject(resource, user, object_id, marker, body)
-        if matches(str(object_id), marker):
-            self.leftovers.append(f"{created.path} (user {user.name}): marker is part of the ID")
-            raise ProbeError(
-                f"The API builds the ID from the field with {MARKER}, so B would know it. "
-                "Put the marker in another field."
-            )
         try:
             seen = self._read_own(created)
         except ProbeError:
@@ -234,11 +228,22 @@ class Scanner:
             )
             raise
         self.created.append(created)
+        if matches(str(object_id), marker):
+            raise ProbeError(
+                f"The API builds the ID from the field with {MARKER}, so B would know it. "
+                "Put the marker in another field."
+            )
         return created, seen
 
     def _read_own(self, target: OwnedObject) -> Reply:
         reply = self.client.send(target.owner, "GET", target.path)
         if not target.verified(reply):
+            if reply.ok:
+                raise ProbeError(
+                    f"Control failed: user {target.owner.name} read their own "
+                    f"{target.resource.name}, but not the value that was sent in the field "
+                    f"with {MARKER}."
+                )
             raise ProbeError(
                 f"Control failed: user {target.owner.name} cannot read their own "
                 f"{target.resource.name} (HTTP {reply.status})."
@@ -358,6 +363,14 @@ class Scanner:
             reply = self.client.send(item.owner, "GET", item.path, phase=phase)
         return reply
 
+    def _can_find_a_new_one(self, resource: Resource) -> bool:
+        """Tell an object that was deleted from an API that has stopped finding anything."""
+        try:
+            self._create(resource, self.a)
+        except ProbeError:
+            return False
+        return True
+
     def _write(self, resource: Resource, method: str) -> tuple[Judgement, Any]:
         def attempt(
             user: User, target: OwnedObject
@@ -390,7 +403,7 @@ class Scanner:
         # If A cannot do this either, B being rejected would prove nothing.
         spare, _ = self._create(resource, self.a)
         reply, marker, _, after = attempt(self.a, spare)
-        missing = after is not None and after.status in GONE and (reply is None or reply.ok)
+        missing = after is not None and after.status in GONE
         if missing:
             self.created.remove(spare)
         worked = spare.last_write is not None if marker else missing
@@ -402,7 +415,14 @@ class Scanner:
 
         target, before = self._create(resource, self.a)
         before_again = self._read_own(target)
+        public_view = self.client.send(self.b, "GET", target.path) if resource.public else None
         reply, marker, body, after = attempt(self.b, target)
+        others_found = False
+        if after and after.status in GONE:
+            self.created.remove(target)  # Its ID may be reused by the next object.
+            others_found = self._can_find_a_new_one(resource)
+            if not others_found:
+                self.created.append(target)
         judgement = judge_write(
             target.marker,
             marker,
@@ -412,11 +432,9 @@ class Scanner:
             reply,
             after,
             body,
-            public=resource.public,
-            confirmed_missing=after is not None and after.status in GONE,
+            others_found=others_found,
+            public_view=public_view,
         )
-        if judgement[2] is Effect.DELETED:
-            self.created.remove(target)
         return judgement, marker if target.last_write else target.marker
 
     def _clean_up(self) -> None:
@@ -443,10 +461,10 @@ class Scanner:
         if not item.verified(found):
             return f"not deleted, because it no longer has this scan's data (HTTP {found.status})"
         try:
-            reply = self.client.send(item.owner, "DELETE", item.path, phase="cleanup")
+            self.client.send(item.owner, "DELETE", item.path, phase="cleanup")
         except ProbeError:
-            reply = None
+            pass  # It may have worked anyway.
         left = self._read_state(item, "cleanup")
-        if left.status in GONE and (reply is None or reply.ok):
+        if left.status in GONE:
             return None
         return f"could not confirm that it was deleted (HTTP {left.status})"

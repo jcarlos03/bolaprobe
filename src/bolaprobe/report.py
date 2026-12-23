@@ -95,7 +95,7 @@ def render_plan(tests: Sequence[PlannedTest]) -> str:
             lines.append(f"  A sends {method} to the first one, to check that it works")
             lines.append(f"  B sends {method} to the second one, then A reads it again")
     lines += ["", "B also creates or reads one object of its own per resource, as a control."]
-    lines += ["Cleanup is attempted only for objects with verified test data."]
+    lines += ["At the end, the scan deletes the objects that it can confirm as its own."]
     created = {t.operation.path for t in tests if not t.skip_reason and t.resource.create}
     deletable = {t.operation.path for t in tests if t.operation.method == "DELETE"}
     if stuck := sorted(created - deletable):
@@ -112,7 +112,9 @@ def redact(text: str, secrets: Sequence[str]) -> str:
         if not secret:
             continue
         in_json = json.dumps(secret)[1:-1]
-        forms |= {secret, in_json, in_json.replace("/", "\\/"), quote(secret), quote(secret, "")}
+        forms |= {secret, in_json, in_json.replace("/", "\\/")}
+        for in_url in (quote(secret), quote(secret, "")):
+            forms |= {in_url, re.sub("%..", lambda escape: escape.group().lower(), in_url)}
     for form in sorted(forms, key=len, reverse=True):  # One token may contain the other.
         text = text.replace(form, "[REDACTED]")
     return text

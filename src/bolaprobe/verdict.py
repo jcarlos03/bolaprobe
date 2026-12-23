@@ -61,8 +61,8 @@ def judge_read(
         if public:
             reason = "Readable by other users, as declared in the configuration."
             return Verdict.OK, reason, Effect.PUBLIC
-        if anonymous is None or not (anonymous.ok or anonymous.status in DENIED | {401}):
-            reason = "B received A's data, but the anonymous access check failed."
+        if anonymous is None or anonymous.status == 429 or anonymous.status >= 500:
+            reason = "B received A's data, but it is not known if it also works without logging in."
             return Verdict.REVIEW, reason, None
         if contains_value(anonymous, private_value):
             reason = (
@@ -103,15 +103,18 @@ def judge_write(
     after: Reply | None,
     sent: Any = None,
     *,
-    public: bool = False,
-    confirmed_missing: bool = False,
+    others_found: bool = False,
+    public_view: Reply | None = None,
 ) -> Judgement:
-    """Judge B's PUT, PATCH or DELETE by what A sees afterwards.
+    """Judge B's PUT, PATCH or DELETE by what A sees afterwards, not by what B is told.
 
-    A missing response does not erase evidence from the other response.
+    ``attacker`` or ``after`` is None when that answer never arrived, which does not erase
+    what the other one shows. ``others_found`` says that A could still find a different
+    object. ``public_view`` is what B can read anyway, if the resource is declared public.
     """
-    if after and after.status in GONE and confirmed_missing and (attacker is None or attacker.ok):
-        reason = "A could not find the object on two consecutive reads after B's request."
+    if after and after.status in GONE and others_found:
+        answer = f"B got {attacker.status}" if attacker else "B got no answer"
+        reason = f"{answer}, and A can no longer find this object, although A can find others."
         return Verdict.VULNERABLE, reason, Effect.DELETED
     if after and attacker_marker and stored_marker(after, sent, attacker_marker):
         return Verdict.VULNERABLE, "A now sees the value that B wrote.", Effect.CHANGED
@@ -126,7 +129,8 @@ def judge_write(
     else:
         state = "A's object did not change."
 
-    if not public and attacker and contains_value(attacker, owner_marker):
+    is_public = public_view is not None and contains_value(public_view, owner_marker)
+    if attacker and contains_value(attacker, owner_marker) and not is_public:
         reason = f"The answer gave B private data that belongs to A. {state}"
         return Verdict.VULNERABLE, reason, Effect.LEAKED
     if after is None:
@@ -140,11 +144,8 @@ def judge_write(
         return Verdict.REVIEW, state, None
     if attacker is None:
         return Verdict.INCONCLUSIVE, f"B's request got no answer. {state}", None
-    if public and attacker.is_json and attacker.body == before.body:
-        if not (attacker.ok or attacker.status in DENIED):
-            return Verdict.INCONCLUSIVE, _unrelated(attacker), None
-        return Verdict.OK, "B received the declared public data. A's object did not change.", None
-    if fields := shared_fields(before, attacker, object_id, sent):
+    known = public_view.body if public_view else None
+    if fields := shared_fields(before, attacker, object_id, sent, known):
         return Verdict.REVIEW, _shared(attacker, fields), None
     if attacker.ok or attacker.status in DENIED:
         return Verdict.OK, f"B got {attacker.status} and A's object did not change.", None

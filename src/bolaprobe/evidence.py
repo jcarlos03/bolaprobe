@@ -42,22 +42,30 @@ def contains_value(reply: Reply, wanted: Any) -> bool:
 
 
 def stored_marker(reply: Reply, sent: Any, marker: str) -> bool:
-    """Only a successful read of the marked JSON field can establish persistence."""
-    if not reply.ok or not reply.is_json:
-        return False
-    fields = flatten(reply.body)
-    return any(
-        isinstance(value, str) and marker in value and fields.get(path) == value
-        for path, value in flatten(sent).items()
-    )
+    """Whether the object that was read has the marker in the field where it was sent.
+
+    Finding it anywhere is enough to say that somebody received it, but not to say that this
+    object is ours: an API can repeat the last request in a header or an error. Fields are
+    matched by name, because many APIs answer {"data": {...}} to a plain request.
+    """
+
+    def names(body: Any) -> set[str]:
+        found = set()
+        for path, value in flatten(body).items():
+            keys = [part for part in path if isinstance(part, str)]
+            if keys and isinstance(value, str) and marker in value:
+                found.add(keys[-1])
+        return found
+
+    return reply.ok and reply.is_json and bool(names(sent) & names(reply.body))
 
 
-def shared_fields(owner: Reply, attacker: Reply, object_id: Any, sent: Any = None) -> list[str]:
+def shared_fields(owner: Reply, attacker: Reply, object_id: Any, *known: Any) -> list[str]:
     """Names of fields holding the same informative value in both responses.
 
     Fields are matched by name and not by position, so an object wrapped in
-    {"data": ...} is still recognized. Values that B sent are ignored: an API that
-    repeats them is not giving anything away.
+    {"data": ...} is still recognized. ``known`` has bodies that B already had, such as the
+    one B sent: an API that repeats them is not giving anything away.
     """
 
     def informative(body: Any) -> list[tuple[str, Any]]:
@@ -70,12 +78,13 @@ def shared_fields(owner: Reply, attacker: Reply, object_id: Any, sent: Any = Non
                 pairs.append((names[-1], value))
         return pairs
 
-    theirs, known = informative(attacker.body), informative(sent)
+    theirs = informative(attacker.body)
+    old = [pair for body in known for pair in informative(body)]
     return sorted(
         {
             name
             for name, value in informative(owner.body)
-            if (name, value) in theirs and (name, value) not in known
+            if (name, value) in theirs and (name, value) not in old
         }
     )
 

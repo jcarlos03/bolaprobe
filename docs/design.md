@@ -16,7 +16,7 @@ Out of scope for v1: web interface, AI, other vulnerability classes.
 |---|---|---|
 | User lists object IDs by hand | Simple | Delete tests destroy the listed data |
 | Infer owners from responses | Little configuration | Wrong for shared or public data |
-| **Create the objects as each user (chosen)** | Can verify a per-object marker | Each resource needs a creation recipe |
+| **Create the objects as each user (chosen)** | Owner is known | Each resource needs a creation recipe |
 
 Every created object carries a random marker. User B never sends A's marker, so finding it
 in B's response proves that B received A's data.
@@ -29,10 +29,16 @@ Objects that cannot be created, such as a profile, are configured with an ID and
 field. Only reads are tested on them.
 
 An ID in the answer to a create request does not prove that the object is new, because some APIs
-return an existing one. The owner must first read back a successful JSON response containing
-the exact submitted value at the marked field's path. A header or an unrelated field cannot
-establish ownership. Before cleanup the owner checks the latest verified value again. This
-cannot protect against an upsert or a concurrent change between the read and delete requests.
+return an existing one. So the owner reads the object first, and it is only used, changed or
+deleted if the marker is in the field where it was sent. Before the final delete the owner looks
+again. What this cannot detect is an API that overwrites an older object when asked to create
+one, or another program that changes the object between the read and the delete.
+
+There are two different questions, and mixing them up caused several bugs:
+
+- Did somebody receive the marker? It counts wherever it is, including headers and errors.
+- Is the marker stored in this object? It only counts in a successful JSON answer, in a field
+  with the same name. The position does not matter, because many APIs wrap objects in `data`.
 
 ## Telling real flaws from false positives
 
@@ -44,8 +50,8 @@ A private field that is part of the object's ID is refused: B already knows it f
 
 | What B gets when reading A's object | Result |
 |---|---|
-| A's private marker in the body or a header, with anonymous access ruled out by the control | `VULNERABLE` |
-| A's marker and a failed anonymous control | `REVIEW` |
+| A's marker, in the body or a header, whatever the status code | `VULNERABLE` |
+| A's marker, but the check without a login got no answer, 429 or 5xx | `REVIEW` |
 | Some of A's fields but not the marker, whatever the status code | `REVIEW` |
 | 403, 404 or 410 while A can still read it | `OK` |
 | 2xx without any of A's data (an error inside a 200) | `OK` |
@@ -59,33 +65,36 @@ Each test uses objects made only for that test.
 1. Control: A performs the operation on a spare object. If that fails, a rejection of B
    would prove nothing, so the result is `INCONCLUSIVE`.
 2. B attempts it on another of A's objects.
-3. A reads the object again, even if B received no answer. A missing read (404 or 410)
-   triggers one more read. A contradictory rejection keeps the object under review.
-4. Cleanup checks the owner and marker, requests deletion and checks for absence twice.
-   The report lists any cleanup it could not verify.
+3. A reads that object again. **The verdict comes from what A sees, not from B's status code.**
+   This also happens when B's request gets no answer, because the API may have carried it out
+   before the connection was lost.
+4. If A gets 404 or 410, A looks a second time and then creates and reads another object. That
+   tells a deletion from an API that has stopped finding things for a moment.
+5. At the end the tool deletes what it created and reads it again. Anything that is still there,
+   or that cannot be confirmed as deleted, is listed.
 
 What B asked for and what B achieved are kept apart, so that the report never says more than the
 evidence does:
 
 | What the evidence shows after B's request | Result | Effect |
 |---|---|---|
-| A gets two consecutive 404/410 responses and B received 2xx or no answer | `VULNERABLE` | `deleted` |
-| A verifies B's marked field in a successful JSON read | `VULNERABLE` | `changed` |
-| B's answer has A's private marker, even if A's read fails | `VULNERABLE` | `leaked` |
-| A gets 403 or the denial conflicts with the missing reads | `REVIEW` | |
-| Only a declared public copy was returned on a rejected write and the object stayed intact | `OK` | |
+| A gets 404 or 410 twice, but can find a new object | `VULNERABLE` | `deleted` |
+| A finds the value that B wrote, in its field | `VULNERABLE` | `changed` |
+| B's answer has A's marker, and B cannot read it elsewhere | `VULNERABLE` | `leaked` |
+| A gets 403, or cannot find a new object either | `REVIEW`, since the cause is unknown | |
 | A sees a different change | `REVIEW` | |
-| B's answer has some of A's fields, other than those B sent | `REVIEW` | |
+| B's answer has some of A's fields that B did not send and cannot read elsewhere | `REVIEW` | |
 | Nothing changed, and B got 2xx, 403, 404 or 410 | `OK` | |
 | Anything else | `INCONCLUSIVE` | |
 
-Deletion is inferred from observations. Persistent access masking and concurrent changes can
-look like deletion. A public read declaration grants no write permission.
+An object that the API hides from its owner for good cannot be told from a deleted one. For a
+resource declared public, B reads the object before the attempt, and only what goes beyond that
+counts as a leak. Being public to read never makes a write acceptable.
 
 ## Severity
 
-It depends on the effect. Reading, leaking and modifying start at `high`, deleting at `critical`. A resource marked with `low`
-or `high` sensitivity moves one level down or up. This is a triage order, not a CVSS score.
+It depends on the effect. Reading, leaking and modifying start at `high`, deleting at `critical`.
+A resource marked with `low` or `high` sensitivity moves one level down or up. This is a triage order, not a CVSS score.
 
 ## Safety
 
@@ -95,8 +104,8 @@ or `high` sensitivity moves one level down or up. This is a triage order, not a 
 - Cookies are never stored, so a session given to A cannot reach B or the request without a login.
 - `--dry-run` prints the plan without contacting the API under test, except to download the
   OpenAPI file when it is configured as a URL.
-- Known tokens are masked in output fields, including common URL and JSON escapes.
-  This does not sanitize unrelated secrets or arbitrary encodings.
+- Tokens come from environment variables and are redacted from every output, also when the API
+  returns them with the usual URL or JSON escapes. Other secrets and encodings are not detected.
 - Output files that would replace the configuration, the OpenAPI file or each other are refused
   before the scan starts. Windows path components ending in a dot or space are rejected.
 - Configuration field names must be strings. Quote numeric keys to avoid ambiguous JSON names.

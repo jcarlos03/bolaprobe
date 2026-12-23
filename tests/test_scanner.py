@@ -498,7 +498,9 @@ def test_changed_object_with_old_marker_in_header_is_left_alone():
 
 
 @pytest.mark.parametrize("temporary", [True, False])
-def test_missing_after_denied_delete_is_not_a_confirmed_deletion(temporary):
+def test_only_a_lasting_absence_after_a_rejection_is_a_deletion(temporary):
+    """B gets 403 both times. What decides is whether A can find the object again."""
+
     def hide(api, request, user):
         key = request.url.path.split("/")[-1]
         if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
@@ -513,10 +515,9 @@ def test_missing_after_denied_delete_is_not_a_confirmed_deletion(temporary):
     api = FakeApi(hide)
     _, findings = api.scan()
     last = findings[-1]
-    assert last.effect is None
-    assert last.verdict == (Verdict.OK if temporary else Verdict.REVIEW)
+    assert last.effect is (None if temporary else Effect.DELETED)
+    assert last.verdict is (Verdict.OK if temporary else Verdict.VULNERABLE)
     assert [s.status for s in last.steps if s.phase == "check"] == [404, 200 if temporary else 404]
-    assert bool(api.items) == bool(api.scanner.leftovers) == (not temporary)
 
 
 def test_cleanup_rechecks_temporary_absence_after_delete():
@@ -583,7 +584,7 @@ def test_read_evidence_survives_a_failed_control(lost):
     assert result.verdict == (Verdict.REVIEW if lost == "anonymous" else Verdict.VULNERABLE)
     assert result.evidence and "B received" in result.reason
     if lost == "anonymous":
-        assert "anonymous" in result.reason
+        assert "without logging in" in result.reason
 
 
 def test_public_copy_in_a_denial_does_not_imply_a_leak():
@@ -614,3 +615,103 @@ def test_unexpected_deletion_is_consistent_across_outputs():
     assert json.loads(render_json(findings, [], "demo"))["findings"][1]["effect"] == "deleted"
     assert access_table(findings)[0]["cells"]["PUT"]["answer"] == "deleted"
     assert ">deleted</a>" in render_html(findings, [], "demo")
+
+
+@pytest.mark.parametrize("vulnerable", [True, False])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda item: {"data": item},
+        lambda item: {"item": item, "meta": {"version": 1}},
+        lambda item: [item],
+        lambda item: item | {"v": f"<p>{item['v']}</p>"},
+    ],
+    ids=["data", "named", "list", "decorated"],
+)
+def test_objects_can_come_wrapped(wrap, vulnerable):
+    def wrapped(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        item = api.items.get(key)
+        if not user or not item:
+            return missing_is_404(api, request, user)
+        if item["owner"] != user and not vulnerable:
+            return httpx.Response(403, json={"error": "forbidden"})
+        if request.method == "DELETE":
+            del api.items[key]
+            return httpx.Response(204)
+        if request.method == "PUT":
+            item.update(json.loads(request.content))
+        return httpx.Response(200, json=wrap(item))
+
+    api = FakeApi(wrapped)
+    verdicts, _ = api.scan()
+    assert set(verdicts.values()) == {Verdict.VULNERABLE if vulnerable else Verdict.OK}
+    assert api.items == {}
+    assert api.scanner.leftovers == []
+
+
+@pytest.mark.parametrize("status", [204, 303, 403, 404, 500])
+@pytest.mark.parametrize("everyone", [True, False])
+def test_a_deletion_counts_whatever_the_api_answers(status, everyone):
+    def delete(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        if request.method == "DELETE" and user and (everyone or api.items[key]["owner"] != user):
+            del api.items[key]
+            return httpx.Response(status)
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(delete)
+    _, findings = api.scan()
+    assert (findings[-1].verdict, findings[-1].effect) == (Verdict.VULNERABLE, Effect.DELETED)
+    assert api.items == {}
+    assert api.scanner.leftovers == []
+
+
+def test_an_api_that_stops_finding_anything_is_not_a_deletion():
+    def outage(api, request, user):
+        key = request.url.path.rsplit("/", 1)[-1]
+        if request.method == "DELETE" and user == "B" and api.items[key]["owner"] == "A":
+            api.down = True
+            return httpx.Response(403, json={})
+        if request.method == "GET" and getattr(api, "down", False):
+            return httpx.Response(404, json={})
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(outage)
+    _, findings = api.scan()
+    assert (findings[-1].verdict, findings[-1].effect) == (Verdict.REVIEW, None)
+    assert len(api.scanner.leftovers) == len(api.items)
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_a_rejection_that_says_more_than_the_public_page_needs_review(method):
+    """Anyone can read the item, but only its owner sees the phone."""
+
+    def public(api, request, user):
+        item = api.items.get(request.url.path.rsplit("/", 1)[-1])
+        if not item or not user:
+            return missing_is_404(api, request, user)
+        full = item | {"phone": "600000001"}
+        if request.method == "GET":
+            return httpx.Response(200, json=full if item["owner"] == user else item)
+        if request.method == method and item["owner"] != user:
+            return httpx.Response(403, json=full)
+
+    _, findings = FakeApi(public).scan(resource=replace(CREATED, public=True))
+    finding = next(f for f in findings if f.method == method)
+    assert finding.verdict is Verdict.REVIEW
+    assert "phone" in finding.reason
+
+
+def test_an_object_whose_id_is_the_marker_is_still_cleaned_up():
+    def slug(api, request, user):
+        if request.method == "POST":
+            text = json.loads(request.content)["v"]
+            api.items[text] = {"id": text, "owner": user, "v": text}
+            return httpx.Response(201, json=api.items[text])
+        return missing_is_404(api, request, user)
+
+    api = FakeApi(slug)
+    api.scan()
+    assert api.items == {}
+    assert api.scanner.leftovers == []

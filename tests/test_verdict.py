@@ -78,9 +78,7 @@ def test_write_that_landed_is_vulnerable_even_if_the_api_said_no(status):
 
 @pytest.mark.parametrize("status", [404, 410])
 def test_an_object_that_is_gone_is_vulnerable(status):
-    verdict, _, effect = judged(
-        reply(204, ""), reply(status, {}), marker=None, confirmed_missing=True
-    )
+    verdict, _, effect = judged(reply(204, ""), reply(status, {}), marker=None, others_found=True)
     assert (verdict, effect) == (Verdict.VULNERABLE, Effect.DELETED)
 
 
@@ -95,9 +93,16 @@ def test_unavailable_anonymous_check_preserves_read_evidence():
     assert read(OWNER, anonymous=reply(429, {})) == Verdict.REVIEW
 
 
+@pytest.mark.parametrize("status", [302, 400, 401, 403, 404, 422])
+def test_any_anonymous_rejection_shows_that_the_data_is_not_public(status):
+    assert read(OWNER, anonymous=reply(status, {"detail": "login"})) is Verdict.VULNERABLE
+
+
 def test_public_data_does_not_make_writes_public_or_hide_errors():
-    assert judged(OWNER, reply(200, ORDER | {"note": ATTACK}), public=True)[2] == Effect.CHANGED
-    assert judged(reply(503, ORDER), OWNER, public=True)[0] == Verdict.INCONCLUSIVE
+    assert (
+        judged(OWNER, reply(200, ORDER | {"note": ATTACK}), public_view=OWNER)[2] == Effect.CHANGED
+    )
+    assert judged(reply(503, ORDER), OWNER, public_view=OWNER)[0] == Verdict.INCONCLUSIVE
 
 
 @pytest.mark.parametrize("status", [401, 403])
