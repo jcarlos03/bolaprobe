@@ -37,10 +37,15 @@ one, or another program that changes the object between the read and the delete.
 There are two different questions, and mixing them up caused several bugs:
 
 - Did somebody receive the marker? It counts wherever it is, including headers and errors.
-- Is the marker stored in this object? A successful JSON read must identify one record. After
-  unwrapping `data`, `item` or a single-element list, each marked field must match its original
-  path and value. A single HTML paragraph around that value is allowed. A conflicting `id`,
-  competing records or a marker found only in metadata cannot authorize cleanup.
+- Is the marker stored in this object? It only counts in a successful JSON answer with a single
+  object, either directly or inside `data`, `item` or a list with one element. The field must be
+  in the same place and have the same value that was sent, although a `<p>` around it is
+  accepted. If the answer has a different `id`, it is another object.
+
+The second question decides whether the tool may change or delete something, so it is strict on
+purpose. Some APIs repeat the last request next to the object. An earlier version accepted the
+marker there and, in a simulated API, deleted an object that was not its own. The price is that
+an API with another shape gets `INCONCLUSIVE`, and its test objects are listed instead of deleted.
 
 ## Telling real flaws from false positives
 
@@ -70,9 +75,9 @@ Each test uses objects made only for that test.
 3. A reads that object again. **The verdict comes from what A sees, not from B's status code.**
    This also happens when B's request gets no answer, because the API may have carried it out
    before the connection was lost.
-4. After two missing reads (404 or 410), A creates and reads a control object, then checks the
-   original once more. If it reappears, cleanup must verify its marker again. If the control
-   reused the original ID, the deletion remains uncertain.
+4. If A gets 404 or 410 twice, A creates and reads another object and then looks for the first
+   one again. That tells a deletion from an API that has stopped finding things for a moment. If
+   the new object was given the same ID, there is no way to know, so the result is `REVIEW`.
 5. At the end the tool deletes what it created and reads it again. Anything that is still there,
    or that cannot be confirmed as deleted, is listed.
 
@@ -81,7 +86,7 @@ evidence does:
 
 | What the evidence shows after B's request | Result | Effect |
 |---|---|---|
-| A gets 404 or 410 twice and again after reading a distinct control object | `VULNERABLE` | `deleted` |
+| A gets 404 or 410 three times, but can find a new object | `VULNERABLE` | `deleted` |
 | A finds the value that B wrote, in its field | `VULNERABLE` | `changed` |
 | B's answer has A's marker, and B cannot read it elsewhere | `VULNERABLE` | `leaked` |
 | A gets 403, or cannot find a new object either | `REVIEW`, since the cause is unknown | |
@@ -90,7 +95,7 @@ evidence does:
 | Nothing changed, and B got 2xx, 403, 404 or 410 | `OK` | |
 | Anything else | `INCONCLUSIVE` | |
 
-An object hidden from its owner throughout the checks can look like a deleted one. For a
+An object that the API hides from its owner for good looks the same as a deleted one. For a
 resource declared public, B reads the object before the attempt, and only what goes beyond that
 counts as a leak. Being public to read never makes a write acceptable.
 
